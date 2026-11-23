@@ -14,6 +14,12 @@ import {
   sanitizeErrorMessage,
   verifyServiceRoleConnection,
   TestFixtureRegistry,
+  signHs256Jwt,
+  generateLocalTestCredentials,
+  DEFAULT_LOCAL_SUPABASE_URL,
+  DEFAULT_LOCAL_JWT_SECRET,
+  DEFAULT_LOCAL_ANON_KEY,
+  DEFAULT_LOCAL_SERVICE_ROLE_KEY,
 } from './helpers/supabase_rls_preflight';
 
 // Helper to create valid mock JWTs for unit testing the preflight parser
@@ -912,6 +918,85 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       const cleanRes2 = await registry.cleanup(mockAdminClient);
       expect(cleanRes2.success).toBe(true);
       expect(cleanRes2.errors).toHaveLength(0);
+    });
+  });
+
+  // ----------------------------------------------------------------------------
+  // Local Credential & Signing Tests
+  // ----------------------------------------------------------------------------
+  describe('Local Credential & Signing Engine', () => {
+    it('generates valid, distinct test credentials that satisfy all preflight criteria', () => {
+      const creds = generateLocalTestCredentials(DEFAULT_LOCAL_JWT_SECRET, { runId: 'unit_test_run' });
+
+      expect(creds.userAId).toContain('unit_test_run');
+      expect(creds.userBId).toContain('unit_test_run');
+      expect(creds.userCId).toContain('unit_test_run');
+      expect(creds.userDId).toContain('unit_test_run');
+
+      // Distinct users
+      expect(creds.userAId).not.toBe(creds.userBId);
+      expect(creds.userAId).not.toBe(creds.userCId);
+      expect(creds.userBId).not.toBe(creds.userCId);
+      expect(creds.userDId).not.toBe(creds.userCId);
+
+      // Distinct organizations
+      expect(creds.orgAId).not.toBe(creds.orgBId);
+
+      // Validate individual tokens with strict orgId requirement for tenants
+      const valA = validateTenantJwt(creds.jwtA, 'Tenant A', { requireOrgId: true });
+      expect(valA.valid).toBe(true);
+      expect(valA.sub).toBe(creds.userAId);
+      expect(valA.orgId).toBe(creds.orgAId);
+
+      const valB = validateTenantJwt(creds.jwtB, 'Tenant B', { requireOrgId: true });
+      expect(valB.valid).toBe(true);
+      expect(valB.sub).toBe(creds.userBId);
+      expect(valB.orgId).toBe(creds.orgBId);
+
+      const valC = validateTenantJwt(creds.jwtC, 'User C', { requireOrgId: false });
+      expect(valC.valid).toBe(true);
+      expect(valC.sub).toBe(creds.userCId);
+      expect(valC.orgId).toBeUndefined();
+
+      const valD = validateTenantJwt(creds.jwtD, 'User D', { requireOrgId: false });
+      expect(valD.valid).toBe(true);
+      expect(valD.sub).toBe(creds.userDId);
+      expect(valD.orgId).toBeUndefined();
+
+      // Ensure credentials satisfy validateRlsPreflight
+      const preflightResult = validateRlsPreflight({
+        TEST_SUPABASE_URL: DEFAULT_LOCAL_SUPABASE_URL,
+        TEST_SUPABASE_ANON_KEY: DEFAULT_LOCAL_ANON_KEY,
+        TEST_SUPABASE_SERVICE_ROLE_KEY: DEFAULT_LOCAL_SERVICE_ROLE_KEY,
+        TEST_JWT_TENANT_A: creds.jwtA,
+        TEST_JWT_TENANT_B: creds.jwtB,
+        TEST_JWT_USER_C: creds.jwtC,
+        TEST_JWT_USER_D: creds.jwtD,
+      });
+
+      expect(preflightResult.isReady).toBe(true);
+      expect(preflightResult.isBlocked).toBe(false);
+      expect(preflightResult.blockedReasons).toHaveLength(0);
+      expect(preflightResult.config?.tenantA.sub).toBe(creds.userAId);
+      expect(preflightResult.config?.tenantB.sub).toBe(creds.userBId);
+      expect(preflightResult.config?.userC.sub).toBe(creds.userCId);
+      expect(preflightResult.config?.userD?.sub).toBe(creds.userDId);
+    });
+
+    it('signHs256Jwt generates authentic 3-part base64url tokens with correct signature', () => {
+      const payload = { sub: 'test_sub', org_id: 'test_org' };
+      const secret = 'test-secret-value-32-chars-long!!';
+      const token = signHs256Jwt(payload, secret);
+
+      const parts = token.split('.');
+      expect(parts).toHaveLength(3);
+
+      const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+      expect(header).toEqual({ alg: 'HS256', typ: 'JWT' });
+
+      const decoded = decodeJwtPayload(token);
+      expect(decoded?.sub).toBe('test_sub');
+      expect(decoded?.org_id).toBe('test_org');
     });
   });
 });

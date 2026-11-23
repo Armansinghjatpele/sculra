@@ -3,7 +3,128 @@
 // (frontend/tests/helpers/supabase_rls_preflight.ts)
 // ==============================================================================
 
+import crypto from 'crypto';
 import { SupabaseClient } from '@supabase/supabase-js';
+
+export const DEFAULT_LOCAL_SUPABASE_URL = 'http://127.0.0.1:54321';
+export const DEFAULT_LOCAL_JWT_SECRET = 'super-secret-jwt-token-with-at-least-32-characters-long';
+export const DEFAULT_LOCAL_ANON_KEY =
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0';
+export const DEFAULT_LOCAL_SERVICE_ROLE_KEY =
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU';
+
+export interface LocalTestCredentials {
+  jwtA: string;
+  jwtB: string;
+  jwtC: string;
+  jwtD: string;
+  userAId: string;
+  userBId: string;
+  userCId: string;
+  userDId: string;
+  orgAId: string;
+  orgBId: string;
+}
+
+/**
+ * Signs an HS256 JWT using a local secret.
+ * Used exclusively for local test environments (127.0.0.1/localhost).
+ */
+export function signHs256Jwt(payload: Record<string, any>, secret: string): string {
+  const header = { alg: 'HS256', typ: 'JWT' };
+  const encode = (obj: any) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const unsignedToken = `${encode(header)}.${encode(payload)}`;
+  const signature = crypto.createHmac('sha256', secret).update(unsignedToken).digest('base64url');
+  return `${unsignedToken}.${signature}`;
+}
+
+/**
+ * Dynamically generates valid, distinct test credentials in-memory for local Supabase RLS testing.
+ * Strictly used only for local test targets (127.0.0.1/localhost).
+ * Generates distinct user and organization claims for:
+ * - Tenant A (user_local_tenant_a_*, org_local_tenant_a_*)
+ * - Tenant B (user_local_tenant_b_*, org_local_tenant_b_*)
+ * - Personal User C (user_local_personal_c_*, no org)
+ * - Negative-control User D (user_local_personal_d_*, no org)
+ */
+export function generateLocalTestCredentials(
+  secret: string = DEFAULT_LOCAL_JWT_SECRET,
+  options: { runId?: string } = {}
+): LocalTestCredentials {
+  const runId = options.runId || crypto.randomUUID().slice(0, 8);
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + 86400; // 24 hours
+
+  const userAId = `user_local_tenant_a_${runId}`;
+  const orgAId = `org_local_tenant_a_${runId}`;
+  const userBId = `user_local_tenant_b_${runId}`;
+  const orgBId = `org_local_tenant_b_${runId}`;
+  const userCId = `user_local_personal_c_${runId}`;
+  const userDId = `user_local_personal_d_${runId}`;
+
+  const jwtA = signHs256Jwt(
+    {
+      sub: userAId,
+      org_id: orgAId,
+      role: 'authenticated',
+      aud: 'authenticated',
+      app_metadata: { provider: 'clerk' },
+      exp,
+      iat: now,
+    },
+    secret
+  );
+
+  const jwtB = signHs256Jwt(
+    {
+      sub: userBId,
+      org_id: orgBId,
+      role: 'authenticated',
+      aud: 'authenticated',
+      app_metadata: { provider: 'clerk' },
+      exp,
+      iat: now,
+    },
+    secret
+  );
+
+  const jwtC = signHs256Jwt(
+    {
+      sub: userCId,
+      role: 'authenticated',
+      aud: 'authenticated',
+      app_metadata: { provider: 'clerk' },
+      exp,
+      iat: now,
+    },
+    secret
+  );
+
+  const jwtD = signHs256Jwt(
+    {
+      sub: userDId,
+      role: 'authenticated',
+      aud: 'authenticated',
+      app_metadata: { provider: 'clerk' },
+      exp,
+      iat: now,
+    },
+    secret
+  );
+
+  return {
+    jwtA,
+    jwtB,
+    jwtC,
+    jwtD,
+    userAId,
+    userBId,
+    userCId,
+    userDId,
+    orgAId,
+    orgBId,
+  };
+}
 
 export interface PreflightConfig {
   url: string;

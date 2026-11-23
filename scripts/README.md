@@ -38,7 +38,12 @@ Sculra's Row-Level Security (RLS) architecture verifies tenant isolation across 
    supabase start
    ```
    This provisions local containers on `http://127.0.0.1:54321` and automatically applies all migrations in `supabase/migrations/`.
-3. **Configure Environment Variables**:
+3. **Execute Against Local Stack**:
+   The runner automatically detects local execution when `--local` (or `TEST_SUPABASE_URL=http://127.0.0.1:54321`) is supplied, and dynamically generates valid in-memory HMAC-SHA256 test JWTs signed with the local secret:
+   ```bash
+   pnpm run test:rls:isolated -- --local
+   ```
+   Or explicitly configure custom environment variables:
    ```bash
    export TEST_SUPABASE_URL=http://127.0.0.1:54321
    export TEST_SUPABASE_ANON_KEY=<local-anon-key-from-supabase-status>

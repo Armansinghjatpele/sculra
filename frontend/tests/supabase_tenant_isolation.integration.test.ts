@@ -179,7 +179,6 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
           id: testRunAId,
           organization_id: testOrgAId,
           project_id: testProjectAId,
-          source_type: 'website',
           trigger_type: 'manual',
           status: 'passed',
           created_by: userAId,
@@ -188,7 +187,6 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
           id: testRunBId,
           organization_id: testOrgBId,
           project_id: testProjectBId,
-          source_type: 'website',
           trigger_type: 'manual',
           status: 'passed',
           created_by: userBId,
@@ -616,7 +614,6 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
       .insert({
         project_id: testProjectBId,
         organization_id: testOrgBId,
-        source_type: 'website',
         trigger_type: 'manual',
         status: 'queued',
         created_by: userAId,
@@ -625,6 +622,8 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
 
     expect(insertedRun).toBeNull();
     expect(insertRunErr).not.toBeNull();
+    // PostgreSQL RLS error code 42501 (insufficient_privilege)
+    expect(insertRunErr?.code).toBe('42501');
   });
 
   // ----------------------------------------------------------------------------

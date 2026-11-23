@@ -40,14 +40,17 @@ describe('Isolated Supabase RLS Test Runner', () => {
     const config1 = resolveRunnerConfig({}, ['--check-only']);
     expect(config1.checkOnly).toBe(true);
     expect(config1.verbose).toBe(false);
+    expect(config1.local).toBe(false);
 
-    const config2 = resolveRunnerConfig({}, ['--dry-run', '-v']);
+    const config2 = resolveRunnerConfig({}, ['--dry-run', '-v', '--local']);
     expect(config2.checkOnly).toBe(true);
     expect(config2.verbose).toBe(true);
+    expect(config2.local).toBe(true);
 
-    const config3 = resolveRunnerConfig({}, []);
+    const config3 = resolveRunnerConfig({}, ['-l']);
     expect(config3.checkOnly).toBe(false);
     expect(config3.verbose).toBe(false);
+    expect(config3.local).toBe(true);
   });
 
   it('strictly halts with exitCode 1 when target matches protected production Supabase instance', async () => {
@@ -173,8 +176,8 @@ describe('Isolated Supabase RLS Test Runner', () => {
 
     const expectedCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
     expect(capturedCmd).toBe(expectedCmd);
-    expect(capturedArgs).toEqual(['test', 'tests/supabase_tenant_isolation.integration.test.ts', '--run']);
-    expect(capturedOptions?.shell).toBe(false);
+    expect(capturedArgs).toEqual(['test', 'tests/supabase_tenant_isolation.integration.test.ts']);
+    expect(capturedOptions?.shell).toBe(process.platform === 'win32');
     expect(result.exitCode).toBe(0);
     expect(result.message).toContain('All RLS integration scenarios passed');
   });
@@ -219,5 +222,51 @@ describe('Isolated Supabase RLS Test Runner', () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.message).toContain('Failed to spawn test process: spawn ENOENT for pnpm');
+  });
+
+  it('automatically provisions valid local test credentials when local: true in --check-only mode', async () => {
+    const result = await runIsolatedSupabaseRls({
+      env: {},
+      checkOnly: true,
+      verbose: false,
+      local: true,
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.isReady).toBe(true);
+    expect(result.isBlocked).toBe(false);
+    expect(result.message).toContain('Preflight validation successful');
+  });
+
+  it('automatically provisions valid local test credentials when TEST_SUPABASE_URL points to localhost', async () => {
+    const result = await runIsolatedSupabaseRls({
+      env: {
+        TEST_SUPABASE_URL: 'http://localhost:54321',
+      },
+      checkOnly: true,
+      verbose: false,
+      local: false,
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.isReady).toBe(true);
+    expect(result.isBlocked).toBe(false);
+  });
+
+  it('never auto-provisions local test credentials for remote non-production targets', async () => {
+    const result = await runIsolatedSupabaseRls({
+      env: {
+        TEST_SUPABASE_URL: 'https://staging-test.supabase.co',
+        CONFIRM_ISOLATED_TEST_DB: 'true',
+      },
+      checkOnly: true,
+      verbose: false,
+      local: false,
+    });
+
+    expect(result.exitCode).toBe(2);
+    expect(result.isReady).toBe(false);
+    expect(result.isBlocked).toBe(true);
+    expect(result.message).toContain('prerequisites are missing');
   });
 });

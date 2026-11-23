@@ -46,12 +46,18 @@ import {
   verifyServiceRoleConnection,
   sanitizeErrorMessage,
   PreflightResult,
+  DEFAULT_LOCAL_SUPABASE_URL,
+  DEFAULT_LOCAL_JWT_SECRET,
+  DEFAULT_LOCAL_ANON_KEY,
+  DEFAULT_LOCAL_SERVICE_ROLE_KEY,
+  generateLocalTestCredentials,
 } from '../frontend/tests/helpers/supabase_rls_preflight';
 
 export interface RlsRunnerConfig {
   env: Record<string, string | undefined>;
   checkOnly: boolean;
   verbose: boolean;
+  local?: boolean;
   spawnFn?: typeof spawn;
 }
 
@@ -72,11 +78,13 @@ export function resolveRunnerConfig(
 ): RlsRunnerConfig {
   const checkOnly = argv.includes('--check-only') || argv.includes('--dry-run');
   const verbose = argv.includes('--verbose') || argv.includes('-v');
+  const local = argv.includes('--local') || argv.includes('-l');
 
   return {
     env: { ...env },
     checkOnly,
     verbose,
+    local,
   };
 }
 
@@ -161,6 +169,11 @@ export async function runIsolatedSupabaseRls(
 ): Promise<RunnerExecutionResult> {
   const activeEnv = { ...config.env };
 
+  // If --local was explicitly passed and TEST_SUPABASE_URL is not set, default to local URL
+  if (config.local && !activeEnv.TEST_SUPABASE_URL) {
+    activeEnv.TEST_SUPABASE_URL = DEFAULT_LOCAL_SUPABASE_URL;
+  }
+
   // 1. Check for attempt against protected production target
   const targetUrl = activeEnv.TEST_SUPABASE_URL?.trim();
   if (targetUrl && isProductionDatabaseUrl(targetUrl)) {
@@ -177,12 +190,42 @@ export async function runIsolatedSupabaseRls(
     };
   }
 
-  // 2. Attempt dynamic Clerk token acquisition ONLY if target URL is specified,
-  // safe (non-production), and confirmed isolated or local.
   const isTargetLocal = targetUrl ? isLocalDatabaseUrl(targetUrl) : false;
   const isRemoteConfirmed =
     activeEnv.CONFIRM_ISOLATED_TEST_DB === 'true' || activeEnv.ALLOW_REMOTE_TEST_DB === 'true';
 
+  // 2. If running against a verified local test database, auto-configure local credentials if missing
+  if (targetUrl && isTargetLocal) {
+    if (!activeEnv.TEST_SUPABASE_ANON_KEY) {
+      activeEnv.TEST_SUPABASE_ANON_KEY = DEFAULT_LOCAL_ANON_KEY;
+    }
+    if (!activeEnv.TEST_SUPABASE_SERVICE_ROLE_KEY) {
+      activeEnv.TEST_SUPABASE_SERVICE_ROLE_KEY = DEFAULT_LOCAL_SERVICE_ROLE_KEY;
+    }
+
+    const needsTokens =
+      !activeEnv.TEST_JWT_TENANT_A ||
+      !activeEnv.TEST_JWT_TENANT_B ||
+      !activeEnv.TEST_JWT_USER_C;
+
+    if (needsTokens) {
+      const secret =
+        activeEnv.LOCAL_SUPABASE_JWT_SECRET?.trim() ||
+        activeEnv.SUPABASE_JWT_SECRET?.trim() ||
+        DEFAULT_LOCAL_JWT_SECRET;
+      const creds = generateLocalTestCredentials(secret);
+      if (!activeEnv.TEST_JWT_TENANT_A) activeEnv.TEST_JWT_TENANT_A = creds.jwtA;
+      if (!activeEnv.TEST_JWT_TENANT_B) activeEnv.TEST_JWT_TENANT_B = creds.jwtB;
+      if (!activeEnv.TEST_JWT_USER_C) activeEnv.TEST_JWT_USER_C = creds.jwtC;
+      if (!activeEnv.TEST_JWT_USER_D) activeEnv.TEST_JWT_USER_D = creds.jwtD;
+      if (config.verbose) {
+        console.log('[Runner] Provisioned in-memory local test JWTs signed with local secret.');
+      }
+    }
+  }
+
+  // 3. Attempt dynamic Clerk token acquisition ONLY if target URL is specified,
+  // safe (non-production), and confirmed isolated or local.
   if (
     targetUrl &&
     !isProductionDatabaseUrl(targetUrl) &&
@@ -235,7 +278,6 @@ export async function runIsolatedSupabaseRls(
   const vitestArgs = [
     'test',
     'tests/supabase_tenant_isolation.integration.test.ts',
-    '--run',
   ];
 
   const pnpmCommand = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
@@ -247,7 +289,7 @@ export async function runIsolatedSupabaseRls(
     const child = spawnProcess(pnpmCommand, vitestArgs, {
       cwd: frontendDir,
       stdio: 'inherit',
-      shell: false,
+      shell: process.platform === 'win32',
       env: {
         ...process.env,
         ...activeEnv,

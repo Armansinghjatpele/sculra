@@ -36,6 +36,7 @@ temp/
 cache/
 .cache/
 supabase/.temp/
+supabase/.branches/
 
 # System & Editor configurations
 .DS_Store

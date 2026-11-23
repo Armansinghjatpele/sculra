@@ -18,7 +18,7 @@ shadow_port = 54320
 port = 54323
 enabled = true
 
-[inbucket]
+[local_smtp]
 port = 54324
 smtp_port = 25
 pop3_port = 110
@@ -32,4 +32,4 @@ enabled = true
 
 [auth.third_party.clerk]
 enabled = true
-domain = "clerk.sculra.com"
+domain = "full-lamprey-2789.clerk.accounts.dev"
