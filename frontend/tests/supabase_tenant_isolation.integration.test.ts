@@ -19,6 +19,7 @@ import {
   verifyServiceRoleConnection,
   TestFixtureRegistry,
   sanitizeErrorMessage,
+  queryLocalDatabaseProvenance,
 } from './helpers/supabase_rls_preflight';
 
 // ------------------------------------------------------------------------------
@@ -75,6 +76,16 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
     const connCheck = await verifyServiceRoleConnection(adminClient);
     if (!connCheck.ok) {
       throw new Error(`Admin service-role connection verification failed: ${sanitizeErrorMessage(connCheck.error)}`);
+    }
+
+    // Log database provenance for verified local targets
+    if (preflight.config.isLocal) {
+      const provenance = queryLocalDatabaseProvenance();
+      if (provenance) {
+        console.log(
+          `\n[Database Provenance] Database: ${provenance.database} | Server Version: ${provenance.serverVersion} | Image: ${provenance.containerImage || 'unknown'}\n`
+        );
+      }
     }
 
     // 3. Initialize Public / Unauthenticated Client

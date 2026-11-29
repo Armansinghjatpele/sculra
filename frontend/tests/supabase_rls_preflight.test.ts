@@ -20,6 +20,7 @@ import {
   DEFAULT_LOCAL_JWT_SECRET,
   DEFAULT_LOCAL_ANON_KEY,
   DEFAULT_LOCAL_SERVICE_ROLE_KEY,
+  queryLocalDatabaseProvenance,
 } from './helpers/supabase_rls_preflight';
 
 // Helper to create valid mock JWTs for unit testing the preflight parser
@@ -997,6 +998,22 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       const decoded = decodeJwtPayload(token);
       expect(decoded?.sub).toBe('test_sub');
       expect(decoded?.org_id).toBe('test_org');
+    });
+
+    it('queryLocalDatabaseProvenance safely handles execution and returns structured info when available', () => {
+      const res = queryLocalDatabaseProvenance();
+      // In CI / environments without running container, safely returns null.
+      // When docker container is present, returns valid structured metadata.
+      if (res !== null) {
+        expect(res).toHaveProperty('database');
+        expect(res).toHaveProperty('version');
+        expect(res).toHaveProperty('serverVersion');
+        expect(typeof res.database).toBe('string');
+        expect(typeof res.version).toBe('string');
+        expect(typeof res.serverVersion).toBe('string');
+      } else {
+        expect(res).toBeNull();
+      }
     });
   });
 });

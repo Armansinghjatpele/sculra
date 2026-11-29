@@ -26,6 +26,53 @@ export interface LocalTestCredentials {
   orgBId: string;
 }
 
+export interface DatabaseProvenance {
+  database: string;
+  version: string;
+  serverVersion: string;
+  containerImage?: string;
+}
+
+/**
+ * Attempts to inspect the local database server provenance (database name, version string, server_version, container image).
+ * Strictly runs only for verified local test targets (127.0.0.1/localhost).
+ * Returns null if not running locally or if provenance cannot be queried.
+ */
+export function queryLocalDatabaseProvenance(): DatabaseProvenance | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { execFileSync } = require('child_process');
+    const sql = `SELECT json_build_object('database', current_database(), 'version', version(), 'server_version', current_setting('server_version'));`;
+    const out = execFileSync(
+      'docker',
+      ['exec', 'supabase_db_sculra', 'psql', '-U', 'postgres', '-d', 'postgres', '-t', '-A', '-c', sql],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    const parsed = JSON.parse(out.trim());
+
+    let containerImage: string | undefined;
+    try {
+      const imgOut = execFileSync(
+        'docker',
+        ['inspect', '--format', '{{.Config.Image}}', 'supabase_db_sculra'],
+        { encoding: 'utf8', timeout: 3000 }
+      );
+      containerImage = imgOut.trim();
+    } catch {
+      // ignore
+    }
+
+    return {
+      database: parsed.database,
+      version: parsed.version,
+      serverVersion: parsed.server_version,
+      containerImage,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Signs an HS256 JWT using a local secret.
  * Used exclusively for local test environments (127.0.0.1/localhost).

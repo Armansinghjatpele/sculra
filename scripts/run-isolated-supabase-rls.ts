@@ -51,6 +51,7 @@ import {
   DEFAULT_LOCAL_ANON_KEY,
   DEFAULT_LOCAL_SERVICE_ROLE_KEY,
   generateLocalTestCredentials,
+  queryLocalDatabaseProvenance,
 } from '../frontend/tests/helpers/supabase_rls_preflight';
 
 export interface RlsRunnerConfig {
@@ -259,6 +260,18 @@ export async function runIsolatedSupabaseRls(
   if (config.checkOnly) {
     console.log('\n[RLS PREFLIGHT AUDIT: READY]');
     console.log(`Target URL: ${preflight.config?.url} (Local: ${preflight.config?.isLocal})`);
+    if (preflight.config?.isLocal) {
+      const provenance = queryLocalDatabaseProvenance();
+      if (provenance) {
+        console.log(`Database Provenance:`);
+        console.log(`  Database:       ${provenance.database}`);
+        console.log(`  Server Version: ${provenance.serverVersion}`);
+        console.log(`  Version String: ${provenance.version}`);
+        if (provenance.containerImage) {
+          console.log(`  Docker Image:   ${provenance.containerImage}`);
+        }
+      }
+    }
     console.log('All required authentic tenant JWTs and service keys validated successfully.\n');
     return {
       exitCode: 0,
@@ -272,6 +285,18 @@ export async function runIsolatedSupabaseRls(
   // 5. Execute integration tests with vitest
   console.log('\n[EXECUTING REAL SUPABASE TENANT-ISOLATION RLS INTEGRATION SUITE]');
   console.log(`Target: ${preflight.config?.url} (Local: ${preflight.config?.isLocal})`);
+  if (preflight.config?.isLocal) {
+    const provenance = queryLocalDatabaseProvenance();
+    if (provenance) {
+      console.log(`Database Provenance:`);
+      console.log(`  Database:       ${provenance.database}`);
+      console.log(`  Server Version: ${provenance.serverVersion}`);
+      console.log(`  Version String: ${provenance.version}`);
+      if (provenance.containerImage) {
+        console.log(`  Docker Image:   ${provenance.containerImage}`);
+      }
+    }
+  }
   console.log('Exercising real PostgreSQL Row-Level Security policies across all 9 scenarios...\n');
 
   const frontendDir = path.resolve(__dirname, '../frontend');
