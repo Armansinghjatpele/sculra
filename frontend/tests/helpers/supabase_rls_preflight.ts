@@ -705,6 +705,9 @@ export class TestFixtureRegistry {
   private issues: string[] = [];
   private incidents: string[] = [];
   private preferences: string[] = [];
+  private releaseGatePolicies: string[] = [];
+  private deployments: string[] = [];
+  private environments: string[] = [];
 
   recordOrg(id: string) {
     this.organizations.push(id);
@@ -732,6 +735,18 @@ export class TestFixtureRegistry {
 
   recordPreference(projectId: string) {
     this.preferences.push(projectId);
+  }
+
+  recordReleaseGatePolicy(id: string) {
+    this.releaseGatePolicies.push(id);
+  }
+
+  recordDeployment(id: string) {
+    this.deployments.push(id);
+  }
+
+  recordEnvironment(id: string) {
+    this.environments.push(id);
   }
 
   /**
@@ -777,6 +792,45 @@ export class TestFixtureRegistry {
         if (error) errors.push(`Issues deletion failed: ${sanitizeErrorMessage(error.message)}`);
       } catch (e: any) {
         errors.push(`Issues deletion exception: ${sanitizeErrorMessage(e?.message)}`);
+      }
+    }
+
+    // 3a. Delete release gate policies
+    if (this.releaseGatePolicies.length > 0) {
+      try {
+        const { error } = await adminClient
+          .from('release_gate_policies')
+          .delete()
+          .in('id', this.releaseGatePolicies);
+        if (error) errors.push(`Release gate policies deletion failed: ${sanitizeErrorMessage(error.message)}`);
+      } catch (e: any) {
+        errors.push(`Release gate policies deletion exception: ${sanitizeErrorMessage(e?.message)}`);
+      }
+    }
+
+    // 3b. Delete deployments
+    if (this.deployments.length > 0) {
+      try {
+        const { error } = await adminClient
+          .from('deployments')
+          .delete()
+          .in('id', this.deployments);
+        if (error) errors.push(`Deployments deletion failed: ${sanitizeErrorMessage(error.message)}`);
+      } catch (e: any) {
+        errors.push(`Deployments deletion exception: ${sanitizeErrorMessage(e?.message)}`);
+      }
+    }
+
+    // 3c. Delete environments
+    if (this.environments.length > 0) {
+      try {
+        const { error } = await adminClient
+          .from('project_environments')
+          .delete()
+          .in('id', this.environments);
+        if (error) errors.push(`Project environments deletion failed: ${sanitizeErrorMessage(error.message)}`);
+      } catch (e: any) {
+        errors.push(`Project environments deletion exception: ${sanitizeErrorMessage(e?.message)}`);
       }
     }
 
@@ -915,6 +969,57 @@ export class TestFixtureRegistry {
         }
       } catch (e: any) {
         verificationErrors.push(`Issues verification query exception: ${sanitizeErrorMessage(e?.message)}`);
+      }
+    }
+
+    // 3a. Verify release gate policies
+    if (this.releaseGatePolicies.length > 0) {
+      try {
+        const { data, error } = await adminClient
+          .from('release_gate_policies')
+          .select('id')
+          .in('id', this.releaseGatePolicies);
+        if (error) {
+          verificationErrors.push(`Release gate policies verification query failed: ${sanitizeErrorMessage(error.message)}`);
+        } else if (data && data.length > 0) {
+          lingering.push(`Release gate policies lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
+        }
+      } catch (e: any) {
+        verificationErrors.push(`Release gate policies verification query exception: ${sanitizeErrorMessage(e?.message)}`);
+      }
+    }
+
+    // 3b. Verify deployments
+    if (this.deployments.length > 0) {
+      try {
+        const { data, error } = await adminClient
+          .from('deployments')
+          .select('id')
+          .in('id', this.deployments);
+        if (error) {
+          verificationErrors.push(`Deployments verification query failed: ${sanitizeErrorMessage(error.message)}`);
+        } else if (data && data.length > 0) {
+          lingering.push(`Deployments lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
+        }
+      } catch (e: any) {
+        verificationErrors.push(`Deployments verification query exception: ${sanitizeErrorMessage(e?.message)}`);
+      }
+    }
+
+    // 3c. Verify environments
+    if (this.environments.length > 0) {
+      try {
+        const { data, error } = await adminClient
+          .from('project_environments')
+          .select('id')
+          .in('id', this.environments);
+        if (error) {
+          verificationErrors.push(`Project environments verification query failed: ${sanitizeErrorMessage(error.message)}`);
+        } else if (data && data.length > 0) {
+          lingering.push(`Project environments lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
+        }
+      } catch (e: any) {
+        verificationErrors.push(`Project environments verification query exception: ${sanitizeErrorMessage(e?.message)}`);
       }
     }
 

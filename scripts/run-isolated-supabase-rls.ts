@@ -297,7 +297,7 @@ export async function runIsolatedSupabaseRls(
       }
     }
   }
-  console.log('Exercising real PostgreSQL Row-Level Security policies across all 9 scenarios...\n');
+  console.log('Exercising real PostgreSQL Row-Level Security policies across all 15 scenarios (including Prompt 81 remediations)...\n');
 
   const frontendDir = path.resolve(__dirname, '../frontend');
   const vitestArgs = [

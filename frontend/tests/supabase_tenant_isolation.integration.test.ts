@@ -55,6 +55,7 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
   const testRunBId = crypto.randomUUID();
   const testIssueAId = crypto.randomUUID();
   const testIssueBId = crypto.randomUUID();
+  const testEnvironmentAId = crypto.randomUUID();
 
   // Extract authentic Clerk user identifiers from validated JWT claims (no fallback to synthetic orgs)
   const userAId = preflight.config?.tenantA.sub || '';
@@ -287,6 +288,23 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         },
       ]);
       if (prefErr) throw new Error(`Setup error (notification_preferences): ${sanitizeErrorMessage(prefErr.message)}`);
+
+      // Project Environments (for deployment boundary verification)
+      fixtureRegistry.recordEnvironment(testEnvironmentAId);
+      const { error: envErr } = await adminClient.from('project_environments').upsert([
+        {
+          id: testEnvironmentAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          name: 'Environment Tenant A',
+          slug: `env-tenant-a-${testEnvironmentAId.slice(0, 6)}`,
+          type: 'STAGING',
+          base_url: 'https://staging.tenant-a.example.com',
+          status: 'ACTIVE',
+          health_status: 'HEALTHY',
+        },
+      ]);
+      if (envErr) throw new Error(`Setup error (project_environments): ${sanitizeErrorMessage(envErr.message)}`);
     } catch (setupErr: any) {
       // Partial setup failure: cleanup already recorded resources and report both errors if rollback fails
       const sanitizedSetupMsg = sanitizeErrorMessage(setupErr?.message || String(setupErr));
@@ -738,5 +756,349 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
 
     expect(orgErr).toBeNull();
     expect(orgs).toHaveLength(0);
+  });
+
+  // ----------------------------------------------------------------------------
+  // Scenario 10: Projects ownership transition & personal workspace updates (SEC-VULN-02)
+  // ----------------------------------------------------------------------------
+  it('10. Projects cannot be detached to personal workspace; legitimate personal updates succeed', async () => {
+    // Negative control: Attempting to detach an organization project to personal workspace (organization_id -> NULL)
+    // is strictly rejected by the project ownership transition trigger and RLS WITH CHECK policy.
+    const { data: updatedOrgProj, error: orgProjErr } = await tenantAClient
+      .from('projects')
+      .update({ organization_id: null })
+      .eq('id', testProjectAId)
+      .select();
+
+    expect(orgProjErr).not.toBeNull();
+    // PostgreSQL insufficient_privilege / trigger rejection error code 42501
+    expect(orgProjErr?.code).toBe('42501');
+    expect(updatedOrgProj).toBeNull();
+
+    // Verify database state: project still belongs to testOrgAId
+    const { data: intactOrgProject, error: verifyOrgErr } = await adminClient
+      .from('projects')
+      .select('organization_id')
+      .eq('id', testProjectAId)
+      .single();
+    expect(verifyOrgErr).toBeNull();
+    expect(intactOrgProject?.organization_id).toBe(testOrgAId);
+
+    // Positive control: Personal workspace owner can legitimately update their personal project
+    const { data: updatedPersonal, error: personalErr } = await personalUserCClient
+      .from('projects')
+      .update({ name: 'Updated Personal Project Name' })
+      .eq('id', testPersonalProjectCId)
+      .select();
+
+    expect(personalErr).toBeNull();
+    expect(updatedPersonal).toHaveLength(1);
+    expect(updatedPersonal![0].name).toBe('Updated Personal Project Name');
+
+    // Verify personal project update in database
+    const { data: verifiedPersonal, error: verifyPersErr } = await adminClient
+      .from('projects')
+      .select('name')
+      .eq('id', testPersonalProjectCId)
+      .single();
+    expect(verifyPersErr).toBeNull();
+    expect(verifiedPersonal?.name).toBe('Updated Personal Project Name');
+  });
+
+  // ----------------------------------------------------------------------------
+  // Scenario 11: Test run creator identity spoofing strictly rejected (SEC-GAP-03)
+  // ----------------------------------------------------------------------------
+  it('11. Test run creator identity spoofing (created_by != sub) is strictly rejected on INSERT', async () => {
+    const spoofedRunId = crypto.randomUUID();
+
+    // Negative control: Tenant A attempts to insert a test run claiming created_by = userBId
+    const { data: spoofedRun, error: spoofErr } = await tenantAClient
+      .from('test_runs')
+      .insert({
+        id: spoofedRunId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        trigger_type: 'manual',
+        status: 'queued',
+        created_by: userBId,
+      })
+      .select();
+
+    expect(spoofedRun).toBeNull();
+    expect(spoofErr).not.toBeNull();
+    expect(spoofErr?.code).toBe('42501');
+
+    // Verify spoofed test run was not created
+    const { data: existingSpoof, error: verifySpoofErr } = await adminClient
+      .from('test_runs')
+      .select('id')
+      .eq('id', spoofedRunId);
+    expect(verifySpoofErr).toBeNull();
+    expect(existingSpoof).toHaveLength(0);
+
+    // Positive control: Tenant A inserting with authentic created_by = userAId succeeds
+    const legitimateRunId = crypto.randomUUID();
+    fixtureRegistry.recordTestRun(legitimateRunId);
+
+    const { data: legitimateRun, error: legitErr } = await tenantAClient
+      .from('test_runs')
+      .insert({
+        id: legitimateRunId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        trigger_type: 'manual',
+        status: 'queued',
+        created_by: userAId,
+      })
+      .select();
+
+    expect(legitErr).toBeNull();
+    expect(legitimateRun).toHaveLength(1);
+
+    // Verify legitimate test run exists with authentic created_by
+    const { data: verifiedLegit, error: verifyLegitErr } = await adminClient
+      .from('test_runs')
+      .select('id, created_by')
+      .eq('id', legitimateRunId)
+      .single();
+    expect(verifyLegitErr).toBeNull();
+    expect(verifiedLegit?.created_by).toBe(userAId);
+  });
+
+  // ----------------------------------------------------------------------------
+  // Scenario 12: Test run cross-tenant project/organization mismatch (SEC-GAP-01)
+  // ----------------------------------------------------------------------------
+  it('12. Test run project/organization mismatch is strictly rejected on INSERT and UPDATE', async () => {
+    const mismatchedRunId = crypto.randomUUID();
+
+    // Negative control (INSERT): Tenant A attempts to insert a test run claiming organization_id = testOrgAId
+    // but project_id = testProjectBId (belonging to Tenant B).
+    const { data: mismatchedRun, error: mismatchErr } = await tenantAClient
+      .from('test_runs')
+      .insert({
+        id: mismatchedRunId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        trigger_type: 'manual',
+        status: 'queued',
+        created_by: userAId,
+      })
+      .select();
+
+    expect(mismatchedRun).toBeNull();
+    expect(mismatchErr).not.toBeNull();
+    expect(mismatchErr?.code).toBe('42501');
+
+    // Verify mismatched run was not inserted
+    const { data: existingMismatch, error: verifyMismatchErr } = await adminClient
+      .from('test_runs')
+      .select('id')
+      .eq('id', mismatchedRunId);
+    expect(verifyMismatchErr).toBeNull();
+    expect(existingMismatch).toHaveLength(0);
+
+    // Negative control (UPDATE): Tenant A attempts to update existing testRunAId to point to testProjectBId
+    const { data: updatedRun } = await tenantAClient
+      .from('test_runs')
+      .update({ project_id: testProjectBId })
+      .eq('id', testRunAId)
+      .select();
+
+    expect(updatedRun === null || (updatedRun && updatedRun.length === 0)).toBe(true);
+
+    // Verify testRunAId project remains testProjectAId
+    const { data: intactRun, error: verifyIntactErr } = await adminClient
+      .from('test_runs')
+      .select('project_id')
+      .eq('id', testRunAId)
+      .single();
+    expect(verifyIntactErr).toBeNull();
+    expect(intactRun?.project_id).toBe(testProjectAId);
+  });
+
+  // ----------------------------------------------------------------------------
+  // Scenario 13: Deployments cross-tenant project/organization mismatch (SEC-GAP-01)
+  // ----------------------------------------------------------------------------
+  it('13. Deployment project/organization mismatch is strictly rejected on INSERT and UPDATE', async () => {
+    const mismatchedDepId = crypto.randomUUID();
+
+    // Negative control (INSERT): Tenant A attempts to insert deployment with mismatched project
+    const { data: mismatchedDep, error: depErr } = await tenantAClient
+      .from('deployments')
+      .insert({
+        id: mismatchedDepId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        environment_id: testEnvironmentAId,
+        commit_sha: 'commit123456',
+        provider: 'GENERIC',
+        status: 'QUEUED',
+        trigger: 'MANUAL',
+      })
+      .select();
+
+    expect(mismatchedDep).toBeNull();
+    expect(depErr).not.toBeNull();
+    expect(depErr?.code).toBe('42501');
+
+    // Verify deployment was not created
+    const { data: existingDep, error: verifyDepErr } = await adminClient
+      .from('deployments')
+      .select('id')
+      .eq('id', mismatchedDepId);
+    expect(verifyDepErr).toBeNull();
+    expect(existingDep).toHaveLength(0);
+
+    // Positive control (INSERT): Tenant A inserts matching deployment
+    const validDepId = crypto.randomUUID();
+    fixtureRegistry.recordDeployment(validDepId);
+
+    const { data: validDep, error: validDepErr } = await tenantAClient
+      .from('deployments')
+      .insert({
+        id: validDepId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        environment_id: testEnvironmentAId,
+        commit_sha: 'commit123456',
+        provider: 'GENERIC',
+        status: 'QUEUED',
+        trigger: 'MANUAL',
+      })
+      .select();
+
+    expect(validDepErr).toBeNull();
+    expect(validDep).toHaveLength(1);
+
+    // Negative control (UPDATE): Tenant A attempts to mutate deployment project_id to foreign project
+    const { data: updatedDep } = await tenantAClient
+      .from('deployments')
+      .update({ project_id: testProjectBId })
+      .eq('id', validDepId)
+      .select();
+
+    expect(updatedDep === null || (updatedDep && updatedDep.length === 0)).toBe(true);
+
+    // Verify deployment project_id remains testProjectAId
+    const { data: intactDep, error: verifyIntactDepErr } = await adminClient
+      .from('deployments')
+      .select('project_id, organization_id')
+      .eq('id', validDepId)
+      .single();
+    expect(verifyIntactDepErr).toBeNull();
+    expect(intactDep?.project_id).toBe(testProjectAId);
+    expect(intactDep?.organization_id).toBe(testOrgAId);
+  });
+
+  // ----------------------------------------------------------------------------
+  // Scenario 14: Notification incidents cross-tenant organization reassignment (SEC-VULN-01)
+  // ----------------------------------------------------------------------------
+  it('14. Notification incident cross-tenant organization reassignment is rejected on UPDATE', async () => {
+    // Negative control: Tenant A attempts to reassign incident to Tenant B organization
+    const { data: reassignedInc } = await tenantAClient
+      .from('notification_incidents')
+      .update({ organization_id: testOrgBId })
+      .eq('id', testIncidentAId)
+      .select();
+
+    expect(reassignedInc === null || (reassignedInc && reassignedInc.length === 0)).toBe(true);
+
+    // Verify incident organization_id in database is unchanged
+    const { data: intactInc, error: verifyIntactIncErr } = await adminClient
+      .from('notification_incidents')
+      .select('organization_id')
+      .eq('id', testIncidentAId)
+      .single();
+    expect(verifyIntactIncErr).toBeNull();
+    expect(intactInc?.organization_id).toBe(testOrgAId);
+
+    // Positive control: Tenant A legitimately updates incident status/summary
+    const { data: updatedInc, error: updateIncErr } = await tenantAClient
+      .from('notification_incidents')
+      .update({ summary: 'Updated Tenant A Incident Summary' })
+      .eq('id', testIncidentAId)
+      .select();
+
+    expect(updateIncErr).toBeNull();
+    expect(updatedInc).toHaveLength(1);
+
+    // Verify update persisted
+    const { data: verifiedInc, error: verifyIncErr } = await adminClient
+      .from('notification_incidents')
+      .select('summary')
+      .eq('id', testIncidentAId)
+      .single();
+    expect(verifyIncErr).toBeNull();
+    expect(verifiedInc?.summary).toBe('Updated Tenant A Incident Summary');
+  });
+
+  // ----------------------------------------------------------------------------
+  // Scenario 15: Release gate policies project/organization mismatch (SEC-GAP-02)
+  // ----------------------------------------------------------------------------
+  it('15. Release gate policy project/organization mismatch is strictly rejected on INSERT and UPDATE', async () => {
+    const mismatchedPolicyId = crypto.randomUUID();
+
+    // Negative control (INSERT): Tenant A attempts to insert policy with organization_id = testOrgAId and project_id = testProjectBId
+    const { data: mismatchedPol, error: polErr } = await tenantAClient
+      .from('release_gate_policies')
+      .insert({
+        id: mismatchedPolicyId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        name: 'Mismatched Policy',
+        version: '1.0.0',
+        rules: [],
+      })
+      .select();
+
+    expect(mismatchedPol).toBeNull();
+    expect(polErr).not.toBeNull();
+    expect(polErr?.code).toBe('42501');
+
+    // Verify policy was not created
+    const { data: existingPol, error: verifyPolErr } = await adminClient
+      .from('release_gate_policies')
+      .select('id')
+      .eq('id', mismatchedPolicyId);
+    expect(verifyPolErr).toBeNull();
+    expect(existingPol).toHaveLength(0);
+
+    // Positive control (INSERT): Tenant A inserts matching release gate policy
+    const validPolicyId = crypto.randomUUID();
+    fixtureRegistry.recordReleaseGatePolicy(validPolicyId);
+
+    const { data: validPol, error: validPolErr } = await tenantAClient
+      .from('release_gate_policies')
+      .insert({
+        id: validPolicyId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        name: 'Valid Gate Policy A',
+        version: '1.0.0',
+        rules: [],
+      })
+      .select();
+
+    expect(validPolErr).toBeNull();
+    expect(validPol).toHaveLength(1);
+
+    // Negative control (UPDATE): Tenant A attempts to update policy to foreign project
+    const { data: updatedPol } = await tenantAClient
+      .from('release_gate_policies')
+      .update({ project_id: testProjectBId })
+      .eq('id', validPolicyId)
+      .select();
+
+    expect(updatedPol === null || (updatedPol && updatedPol.length === 0)).toBe(true);
+
+    // Verify policy in database is unchanged
+    const { data: intactPol, error: verifyIntactPolErr } = await adminClient
+      .from('release_gate_policies')
+      .select('project_id, organization_id')
+      .eq('id', validPolicyId)
+      .single();
+    expect(verifyIntactPolErr).toBeNull();
+    expect(intactPol?.project_id).toBe(testProjectAId);
+    expect(intactPol?.organization_id).toBe(testOrgAId);
   });
 });
