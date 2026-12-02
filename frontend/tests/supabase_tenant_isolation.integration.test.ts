@@ -41,6 +41,7 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
   let tenantAMemberClient: SupabaseClient | null = null;
   let tenantBClient: SupabaseClient;
   let personalUserCClient: SupabaseClient;
+  let personalUserDClient: SupabaseClient | null = null;
   let unauthenticatedClient: SupabaseClient;
 
   const fixtureRegistry = new TestFixtureRegistry();
@@ -135,6 +136,32 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         },
       },
     });
+
+    if (preflight.config.userD?.jwt || preflight.config.isLocal) {
+      const userDJwt =
+        preflight.config.userD?.jwt ||
+        signHs256Jwt(
+          {
+            sub: userDId,
+            role: 'authenticated',
+            aud: 'authenticated',
+            app_metadata: { provider: 'clerk' },
+            exp: Math.floor(Date.now() / 1000) + 86400,
+            iat: Math.floor(Date.now() / 1000),
+          },
+          process.env.LOCAL_SUPABASE_JWT_SECRET?.trim() ||
+            process.env.SUPABASE_JWT_SECRET?.trim() ||
+            DEFAULT_LOCAL_JWT_SECRET
+        );
+      personalUserDClient = createClient(url, anonKey, {
+        auth: { persistSession: false },
+        global: {
+          headers: {
+            Authorization: `Bearer ${userDJwt}`,
+          },
+        },
+      });
+    }
 
     if (preflight.config.isLocal) {
       const localSecret =
@@ -3255,6 +3282,936 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         .eq('id', testReleaseDecisionAId)
         .single();
       expect(intactRelDec?.decision).toBe('APPROVE');
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 33: P83A-FIND-01 — Direct RPC exposure blocked & release RLS preserved
+    // --------------------------------------------------------------------------
+    it('33. Helper release_belongs_to_project_and_org is inaccessible via PostgREST RPC while release previous_release_id RLS works', async () => {
+      const { url, anonKey, tenantA, userC } = preflight.config!;
+
+      async function callOldPublicRpc(bearerToken: string, payload: Record<string, unknown>, schemaProfile?: string) {
+        const headers: Record<string, string> = {
+          apikey: anonKey,
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json',
+        };
+        if (schemaProfile) {
+          headers['Accept-Profile'] = schemaProfile;
+          headers['Content-Profile'] = schemaProfile;
+        }
+        const res = await fetch(`${url}/rest/v1/rpc/release_belongs_to_project_and_org`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const text = await res.text();
+        let body: any = text;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          // keep text
+        }
+        return { status: res.status, body };
+      }
+
+      // 1. Direct PostgREST RPC calls in `public` fail identically (404 PGRST202) for anon, Tenant A, and non-member User C
+      const anonOnA = await callOldPublicRpc(anonKey, {
+        target_release_id: testReleaseAId,
+        target_project_id: testProjectAId,
+        target_org_id: testOrgAId,
+      });
+      const anonOnB = await callOldPublicRpc(anonKey, {
+        target_release_id: testReleaseBId,
+        target_project_id: testProjectBId,
+        target_org_id: testOrgBId,
+      });
+      const tenantAOnA = await callOldPublicRpc(tenantA.jwt, {
+        target_release_id: testReleaseAId,
+        target_project_id: testProjectAId,
+        target_org_id: testOrgAId,
+      });
+      const tenantAOnB = await callOldPublicRpc(tenantA.jwt, {
+        target_release_id: testReleaseBId,
+        target_project_id: testProjectBId,
+        target_org_id: testOrgBId,
+      });
+      const userCOnB = await callOldPublicRpc(userC.jwt, {
+        target_release_id: testReleaseBId,
+        target_project_id: testProjectBId,
+        target_org_id: testOrgBId,
+      });
+
+      for (const res of [anonOnA, anonOnB, tenantAOnA, tenantAOnB, userCOnB]) {
+        expect(res.status).toBe(404);
+        expect(res.body?.code).toBe('PGRST202');
+      }
+
+      // 2. Attempting to target `private` schema via PostgREST profile header is rejected (PGRST106)
+      const privateProfileCall = await callOldPublicRpc(
+        tenantA.jwt,
+        { target_release_id: testReleaseBId, target_project_id: testProjectBId, target_org_id: testOrgBId },
+        'private'
+      );
+      expect(privateProfileCall.status).toBe(406);
+      expect(privateProfileCall.body?.code).toBe('PGRST106');
+
+      if (personalUserDClient && preflight.config?.userD?.jwt) {
+        const userDOnC = await callOldPublicRpc(preflight.config.userD.jwt, {
+          target_release_id: testPersonalReleaseCId,
+          target_project_id: testPersonalProjectCId,
+          target_org_id: null,
+        });
+        expect(userDOnC.status).toBe(404);
+        expect(userDOnC.body?.code).toBe('PGRST202');
+      }
+
+      // 3. Positive RLS controls: authorized org and personal releases with previous_release_id succeed without 42P17
+      const nextOrgRelId = crypto.randomUUID();
+      fixtureRegistry.recordRelease(nextOrgRelId);
+      const { data: nextOrgRel, error: nextOrgRelErr } = await tenantAClient
+        .from('releases')
+        .insert({
+          id: nextOrgRelId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          environment_id: testEnvironmentAId,
+          previous_release_id: testReleaseAId,
+          version: 'v1.0.1-a-chain',
+          commit_sha: 'commit_rel_a_2',
+          status: 'DRAFT',
+        })
+        .select('id, previous_release_id');
+      expect(nextOrgRelErr).toBeNull();
+      expect(nextOrgRel?.[0]?.previous_release_id).toBe(testReleaseAId);
+
+      const { data: upOrgRel, error: upOrgRelErr } = await tenantAClient
+        .from('releases')
+        .update({ status: 'READY', previous_release_id: testReleaseAId })
+        .eq('id', nextOrgRelId)
+        .select('status');
+      expect(upOrgRelErr).toBeNull();
+      expect(upOrgRel?.[0]?.status).toBe('READY');
+
+      const nextPersRelId = crypto.randomUUID();
+      fixtureRegistry.recordRelease(nextPersRelId);
+      const { data: nextPersRel, error: nextPersRelErr } = await personalUserCClient
+        .from('releases')
+        .insert({
+          id: nextPersRelId,
+          organization_id: null,
+          project_id: testPersonalProjectCId,
+          environment_id: testPersonalEnvironmentCId,
+          previous_release_id: testPersonalReleaseCId,
+          version: 'v1.0.1-c-chain',
+          commit_sha: 'commit_rel_c_2',
+          status: 'DRAFT',
+        })
+        .select('id, previous_release_id');
+      expect(nextPersRelErr).toBeNull();
+      expect(nextPersRel?.[0]?.previous_release_id).toBe(testPersonalReleaseCId);
+
+      // Negative control: User D cannot link User C's personal release or read it
+      if (personalUserDClient) {
+        const { data: dReadC } = await personalUserDClient
+          .from('releases')
+          .select('id')
+          .eq('id', testPersonalReleaseCId);
+        expect(dReadC).toHaveLength(0);
+
+        const dEnvId = crypto.randomUUID();
+        fixtureRegistry.recordEnvironment(dEnvId);
+        await adminClient.from('project_environments').insert({
+          id: dEnvId,
+          organization_id: null,
+          project_id: testPersonalProjectDId,
+          name: 'Env Personal D',
+          slug: `env-d-${dEnvId.slice(0, 6)}`,
+          type: 'STAGING',
+          base_url: 'https://d.example.com',
+          status: 'ACTIVE',
+          health_status: 'HEALTHY',
+        });
+
+        const dRelAttemptId = crypto.randomUUID();
+        fixtureRegistry.recordRelease(dRelAttemptId);
+        const { data: dBadChain, error: dBadChainErr } = await personalUserDClient
+          .from('releases')
+          .insert({
+            id: dRelAttemptId,
+            organization_id: null,
+            project_id: testPersonalProjectDId,
+            environment_id: dEnvId,
+            previous_release_id: testPersonalReleaseCId,
+            version: 'v-hijack-prev',
+            commit_sha: 'sha_hijack',
+            status: 'DRAFT',
+          })
+          .select('id');
+        expect(dBadChain).toBeNull();
+        expect(dBadChainErr?.code).toBe('42501');
+      }
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 34: P83A-FIND-02 — project_environments & project_sources isolation
+    // --------------------------------------------------------------------------
+    it('34. Project environments and project sources enforce project/org alignment, personal isolation, and UPDATE WITH CHECK', async () => {
+      // Provision legitimate sources for Tenant A, Tenant B, and Personal User C
+      const srcAId = crypto.randomUUID();
+      const srcBId = crypto.randomUUID();
+      const srcCId = crypto.randomUUID();
+      fixtureRegistry.recordProjectSource(srcAId);
+      fixtureRegistry.recordProjectSource(srcBId);
+      fixtureRegistry.recordProjectSource(srcCId);
+
+      // Positive controls: Tenant A and Personal User C create, read, and update project_sources
+      const { error: srcAErr } = await tenantAClient.from('project_sources').insert({
+        id: srcAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        source_type: 'website',
+        locator: 'https://app.tenant-a.example.com',
+      });
+      expect(srcAErr).toBeNull();
+
+      await adminClient.from('project_sources').insert({
+        id: srcBId,
+        organization_id: testOrgBId,
+        project_id: testProjectBId,
+        source_type: 'website',
+        locator: 'https://app.tenant-b.example.com',
+      });
+
+      const { error: srcCErr } = await personalUserCClient.from('project_sources').insert({
+        id: srcCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        source_type: 'website',
+        locator: 'https://personal-c.example.com',
+      });
+      expect(srcCErr).toBeNull();
+
+      const { data: readSrcA } = await tenantAClient.from('project_sources').select('id').eq('id', srcAId);
+      expect(readSrcA).toHaveLength(1);
+      const { data: upSrcA, error: upSrcAErr } = await tenantAClient
+        .from('project_sources')
+        .update({ locator: 'https://v2.tenant-a.example.com' })
+        .eq('id', srcAId)
+        .select('locator');
+      expect(upSrcAErr).toBeNull();
+      expect(upSrcA?.[0]?.locator).toBe('https://v2.tenant-a.example.com');
+
+      // Negative controls for project_sources: cross-tenant INSERT/UPDATE, NULL org on org project, User D isolation
+      const badSrcProjId = crypto.randomUUID();
+      const badSrcNullId = crypto.randomUUID();
+      fixtureRegistry.recordProjectSource(badSrcProjId);
+      fixtureRegistry.recordProjectSource(badSrcNullId);
+
+      const { error: badSrcProjErr } = await tenantAClient.from('project_sources').insert({
+        id: badSrcProjId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        source_type: 'website',
+        locator: 'https://evil-b.example.com',
+      });
+      expect(badSrcProjErr?.code).toBe('42501');
+
+      const { error: badSrcNullErr } = await tenantAClient.from('project_sources').insert({
+        id: badSrcNullId,
+        organization_id: null,
+        project_id: testProjectAId,
+        source_type: 'website',
+        locator: 'https://null-org.example.com',
+      });
+      expect(badSrcNullErr?.code).toBe('42501');
+
+      const { data: upBadSrcOrg } = await tenantAClient
+        .from('project_sources')
+        .update({ organization_id: testOrgBId })
+        .eq('id', srcAId)
+        .select('id');
+      expect(upBadSrcOrg === null || upBadSrcOrg.length === 0).toBe(true);
+
+      const { data: upBadSrcNull } = await tenantAClient
+        .from('project_sources')
+        .update({ organization_id: null })
+        .eq('id', srcAId)
+        .select('id');
+      expect(upBadSrcNull === null || upBadSrcNull.length === 0).toBe(true);
+
+      if (personalUserDClient) {
+        const { data: dReadSrcC } = await personalUserDClient.from('project_sources').select('id').eq('id', srcCId);
+        expect(dReadSrcC).toHaveLength(0);
+        const { data: dDelSrcC } = await personalUserDClient.from('project_sources').delete().eq('id', srcCId).select('id');
+        expect(dDelSrcC).toHaveLength(0);
+      }
+
+      // Positive controls for project_environments (org with aligned source & credential; personal with aligned source)
+      const envA2Id = crypto.randomUUID();
+      const envC2Id = crypto.randomUUID();
+      fixtureRegistry.recordEnvironment(envA2Id);
+      fixtureRegistry.recordEnvironment(envC2Id);
+
+      const { error: envA2Err } = await tenantAClient.from('project_environments').insert({
+        id: envA2Id,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        source_id: srcAId,
+        credential_id: testCredentialAId,
+        name: 'Aligned Env A2',
+        slug: `aligned-a2-${envA2Id.slice(0, 6)}`,
+        type: 'STAGING',
+        base_url: 'https://staging-a2.example.com',
+        status: 'ACTIVE',
+        health_status: 'HEALTHY',
+      });
+      expect(envA2Err).toBeNull();
+
+      const { error: envC2Err } = await personalUserCClient.from('project_environments').insert({
+        id: envC2Id,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        source_id: srcCId,
+        name: 'Aligned Pers Env C2',
+        slug: `aligned-c2-${envC2Id.slice(0, 6)}`,
+        type: 'PREVIEW',
+        base_url: 'https://preview-c2.example.com',
+        status: 'ACTIVE',
+        health_status: 'HEALTHY',
+      });
+      expect(envC2Err).toBeNull();
+
+      // Negative controls for project_environments
+      const badEnvProjId = crypto.randomUUID();
+      const badEnvNullId = crypto.randomUUID();
+      const badEnvSrcId = crypto.randomUUID();
+      const badEnvCredId = crypto.randomUUID();
+      fixtureRegistry.recordEnvironment(badEnvProjId);
+      fixtureRegistry.recordEnvironment(badEnvNullId);
+      fixtureRegistry.recordEnvironment(badEnvSrcId);
+      fixtureRegistry.recordEnvironment(badEnvCredId);
+
+      const { error: badEnvProjErr } = await tenantAClient.from('project_environments').insert({
+        id: badEnvProjId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        name: 'Bad Env Proj',
+        slug: `bad-env-proj-${badEnvProjId.slice(0, 6)}`,
+        type: 'STAGING',
+        base_url: 'https://bad.example.com',
+        status: 'ACTIVE',
+        health_status: 'HEALTHY',
+      });
+      expect(badEnvProjErr?.code).toBe('42501');
+
+      const { error: badEnvNullErr } = await tenantAClient.from('project_environments').insert({
+        id: badEnvNullId,
+        organization_id: null,
+        project_id: testProjectAId,
+        name: 'Bad Env Null',
+        slug: `bad-env-null-${badEnvNullId.slice(0, 6)}`,
+        type: 'STAGING',
+        base_url: 'https://bad-null.example.com',
+        status: 'ACTIVE',
+        health_status: 'HEALTHY',
+      });
+      expect(badEnvNullErr?.code).toBe('42501');
+
+      const { error: badEnvSrcErr } = await tenantAClient.from('project_environments').insert({
+        id: badEnvSrcId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        source_id: srcBId,
+        name: 'Bad Env Foreign Src',
+        slug: `bad-env-src-${badEnvSrcId.slice(0, 6)}`,
+        type: 'STAGING',
+        base_url: 'https://bad-src.example.com',
+        status: 'ACTIVE',
+        health_status: 'HEALTHY',
+      });
+      expect(badEnvSrcErr?.code).toBe('42501');
+
+      const { error: badEnvCredErr } = await tenantAClient.from('project_environments').insert({
+        id: badEnvCredId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        credential_id: testCredentialBId,
+        name: 'Bad Env Foreign Cred',
+        slug: `bad-env-cred-${badEnvCredId.slice(0, 6)}`,
+        type: 'STAGING',
+        base_url: 'https://bad-cred.example.com',
+        status: 'ACTIVE',
+        health_status: 'HEALTHY',
+      });
+      expect(badEnvCredErr?.code).toBe('42501');
+
+      const { data: upBadEnvOrg } = await tenantAClient
+        .from('project_environments')
+        .update({ organization_id: testOrgBId })
+        .eq('id', envA2Id)
+        .select('id');
+      expect(upBadEnvOrg === null || upBadEnvOrg.length === 0).toBe(true);
+
+      if (personalUserDClient) {
+        const { data: dReadEnvC } = await personalUserDClient.from('project_environments').select('id').eq('id', envC2Id);
+        expect(dReadEnvC).toHaveLength(0);
+      }
+
+      // Personal user can delete own personal source/environment, while cross-tenant delete returns 0 rows
+      const { data: crossDelEnv } = await tenantBClient.from('project_environments').delete().eq('id', envA2Id).select('id');
+      expect(crossDelEnv).toHaveLength(0);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 35: P83A-FIND-02 — qa_campaigns & fix_remediations isolation
+    // --------------------------------------------------------------------------
+    it('35. QA campaigns and fix remediations enforce project/org alignment, personal isolation, linked FKs, and UPDATE WITH CHECK', async () => {
+      // Provision personal test run & personal issue for User C + Tenant B campaign for FK checks
+      const persRunCId = crypto.randomUUID();
+      const persIssueCId = crypto.randomUUID();
+      const campBId = crypto.randomUUID();
+      fixtureRegistry.recordTestRun(persRunCId);
+      fixtureRegistry.recordIssue(persIssueCId);
+      fixtureRegistry.recordQaCampaign(campBId);
+
+      await adminClient.from('test_runs').insert({
+        id: persRunCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        trigger_type: 'manual',
+        status: 'passed',
+        created_by: userCId,
+      });
+      await adminClient.from('issues').insert({
+        id: persIssueCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        test_run_id: persRunCId,
+        title: 'Personal Issue C',
+        severity: 'medium',
+        category: 'functional',
+        status: 'open',
+      });
+      await adminClient.from('qa_campaigns').insert({
+        id: campBId,
+        project_id: testProjectBId,
+        organization_id: testOrgBId,
+        test_run_id: testRunBId,
+        status: 'QUEUED',
+        objective: 'regression',
+      });
+
+      // Positive controls: Tenant A and Personal User C create, read, and update qa_campaigns
+      const campAId = crypto.randomUUID();
+      const campCId = crypto.randomUUID();
+      fixtureRegistry.recordQaCampaign(campAId);
+      fixtureRegistry.recordQaCampaign(campCId);
+
+      const { error: campAErr } = await tenantAClient.from('qa_campaigns').insert({
+        id: campAId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        test_run_id: testRunAId,
+        status: 'QUEUED',
+        objective: 'regression',
+      });
+      expect(campAErr).toBeNull();
+
+      const { error: campCErr } = await personalUserCClient.from('qa_campaigns').insert({
+        id: campCId,
+        project_id: testPersonalProjectCId,
+        organization_id: null,
+        test_run_id: persRunCId,
+        status: 'QUEUED',
+        objective: 'smoke',
+      });
+      expect(campCErr).toBeNull();
+
+      const { data: upCampA, error: upCampAErr } = await tenantAClient
+        .from('qa_campaigns')
+        .update({ status: 'PAUSED' })
+        .eq('id', campAId)
+        .select('status');
+      expect(upCampAErr).toBeNull();
+      expect(upCampA?.[0]?.status).toBe('PAUSED');
+
+      // Negative controls for qa_campaigns
+      const badCampProjId = crypto.randomUUID();
+      const badCampNullId = crypto.randomUUID();
+      const badCampRunId = crypto.randomUUID();
+      fixtureRegistry.recordQaCampaign(badCampProjId);
+      fixtureRegistry.recordQaCampaign(badCampNullId);
+      fixtureRegistry.recordQaCampaign(badCampRunId);
+
+      const { error: badCampProjErr } = await tenantAClient.from('qa_campaigns').insert({
+        id: badCampProjId,
+        project_id: testProjectBId,
+        organization_id: testOrgAId,
+        status: 'QUEUED',
+        objective: 'smoke',
+      });
+      expect(badCampProjErr?.code).toBe('42501');
+
+      const { error: badCampNullErr } = await tenantAClient.from('qa_campaigns').insert({
+        id: badCampNullId,
+        project_id: testProjectAId,
+        organization_id: null,
+        status: 'QUEUED',
+        objective: 'smoke',
+      });
+      expect(badCampNullErr?.code).toBe('42501');
+
+      const { error: badCampRunErr } = await tenantAClient.from('qa_campaigns').insert({
+        id: badCampRunId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        test_run_id: testRunBId,
+        status: 'QUEUED',
+        objective: 'smoke',
+      });
+      expect(badCampRunErr?.code).toBe('42501');
+
+      const { data: upBadCampOrg } = await tenantAClient
+        .from('qa_campaigns')
+        .update({ organization_id: testOrgBId })
+        .eq('id', campAId)
+        .select('id');
+      expect(upBadCampOrg === null || upBadCampOrg.length === 0).toBe(true);
+
+      // Positive controls: Tenant A and Personal User C create, read, and update fix_remediations
+      const fixAId = crypto.randomUUID();
+      const fixCId = crypto.randomUUID();
+      fixtureRegistry.recordFixRemediation(fixAId);
+      fixtureRegistry.recordFixRemediation(fixCId);
+
+      const { error: fixAErr } = await tenantAClient.from('fix_remediations').insert({
+        id: fixAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        issue_id: testIssueAId,
+        test_run_id: testRunAId,
+        campaign_id: campAId,
+        requester_user_id: userAId,
+        source_commit_sha: 'sha_fix_a',
+        mode: 'PLAN_ONLY',
+        status: 'REQUESTED',
+      });
+      expect(fixAErr).toBeNull();
+
+      const { error: fixCErr } = await personalUserCClient.from('fix_remediations').insert({
+        id: fixCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        issue_id: persIssueCId,
+        test_run_id: persRunCId,
+        campaign_id: campCId,
+        requester_user_id: userCId,
+        source_commit_sha: 'sha_fix_c',
+        mode: 'PLAN_ONLY',
+        status: 'REQUESTED',
+      });
+      expect(fixCErr).toBeNull();
+
+      const { data: upFixA, error: upFixAErr } = await tenantAClient
+        .from('fix_remediations')
+        .update({ status: 'AUTHORIZED' })
+        .eq('id', fixAId)
+        .select('status');
+      expect(upFixAErr).toBeNull();
+      expect(upFixA?.[0]?.status).toBe('AUTHORIZED');
+
+      // Negative controls for fix_remediations
+      const badFixProjId = crypto.randomUUID();
+      const badFixNullId = crypto.randomUUID();
+      const badFixIssId = crypto.randomUUID();
+      const badFixCampId = crypto.randomUUID();
+      fixtureRegistry.recordFixRemediation(badFixProjId);
+      fixtureRegistry.recordFixRemediation(badFixNullId);
+      fixtureRegistry.recordFixRemediation(badFixIssId);
+      fixtureRegistry.recordFixRemediation(badFixCampId);
+
+      const { error: badFixProjErr } = await tenantAClient.from('fix_remediations').insert({
+        id: badFixProjId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        issue_id: testIssueBId,
+        requester_user_id: userAId,
+        source_commit_sha: 'sha_bad',
+        mode: 'PLAN_ONLY',
+        status: 'REQUESTED',
+      });
+      expect(badFixProjErr?.code).toBe('42501');
+
+      const { error: badFixNullErr } = await tenantAClient.from('fix_remediations').insert({
+        id: badFixNullId,
+        organization_id: null,
+        project_id: testProjectAId,
+        issue_id: testIssueAId,
+        requester_user_id: userAId,
+        source_commit_sha: 'sha_bad_null',
+        mode: 'PLAN_ONLY',
+        status: 'REQUESTED',
+      });
+      expect(badFixNullErr?.code).toBe('42501');
+
+      const { error: badFixIssErr } = await tenantAClient.from('fix_remediations').insert({
+        id: badFixIssId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        issue_id: testIssueBId,
+        requester_user_id: userAId,
+        source_commit_sha: 'sha_bad_iss',
+        mode: 'PLAN_ONLY',
+        status: 'REQUESTED',
+      });
+      expect(badFixIssErr?.code).toBe('42501');
+
+      const { error: badFixCampErr } = await tenantAClient.from('fix_remediations').insert({
+        id: badFixCampId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        issue_id: testIssueAId,
+        campaign_id: campBId,
+        requester_user_id: userAId,
+        source_commit_sha: 'sha_bad_camp',
+        mode: 'PLAN_ONLY',
+        status: 'REQUESTED',
+      });
+      expect(badFixCampErr?.code).toBe('42501');
+
+      const { data: upBadFixOrg } = await tenantAClient
+        .from('fix_remediations')
+        .update({ organization_id: testOrgBId })
+        .eq('id', fixAId)
+        .select('id');
+      expect(upBadFixOrg === null || upBadFixOrg.length === 0).toBe(true);
+
+      if (personalUserDClient) {
+        const { data: dReadCampC } = await personalUserDClient.from('qa_campaigns').select('id').eq('id', campCId);
+        expect(dReadCampC).toHaveLength(0);
+        const { data: dReadFixC } = await personalUserDClient.from('fix_remediations').select('id').eq('id', fixCId);
+        expect(dReadFixC).toHaveLength(0);
+      }
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 36: P83A-FIND-03 — post_release_verifications.deployment_id integrity
+    // --------------------------------------------------------------------------
+    it('36. Post-release verifications allow aligned and external deployment_id values while blocking cross-tenant deployment UUIDs', async () => {
+      const depAId = crypto.randomUUID();
+      const depBId = crypto.randomUUID();
+      fixtureRegistry.recordDeployment(depAId);
+      fixtureRegistry.recordDeployment(depBId);
+
+      await adminClient.from('deployments').insert([
+        {
+          id: depAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          environment_id: testEnvironmentAId,
+          commit_sha: 'sha_prv_dep_a',
+          provider: 'GENERIC',
+          status: 'SUCCEEDED',
+          trigger: 'MANUAL',
+        },
+        {
+          id: depBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          environment_id: testEnvironmentBId,
+          commit_sha: 'sha_prv_dep_b',
+          provider: 'GENERIC',
+          status: 'SUCCEEDED',
+          trigger: 'MANUAL',
+        },
+      ]);
+
+      // Positive 1: aligned Tenant A deployment UUID string
+      const prvUuidId = crypto.randomUUID();
+      fixtureRegistry.recordPostReleaseVerification(prvUuidId);
+      const { error: prvUuidErr } = await tenantAClient.from('post_release_verifications').insert({
+        id: prvUuidId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        deployment_id: depAId,
+        status: 'QUEUED',
+        health_state: 'UNKNOWN',
+      });
+      expect(prvUuidErr).toBeNull();
+
+      // Positive 2: non-UUID external deployment string preserved
+      const prvExtId = crypto.randomUUID();
+      fixtureRegistry.recordPostReleaseVerification(prvExtId);
+      const { error: prvExtErr } = await tenantAClient.from('post_release_verifications').insert({
+        id: prvExtId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        deployment_id: 'vercel-dpl-external-84',
+        status: 'QUEUED',
+        health_state: 'UNKNOWN',
+      });
+      expect(prvExtErr).toBeNull();
+
+      // Negative 1: cross-tenant Tenant B deployment UUID rejected on INSERT
+      const prvBadDepId = crypto.randomUUID();
+      fixtureRegistry.recordPostReleaseVerification(prvBadDepId);
+      const { data: badDepIns, error: badDepErr } = await tenantAClient
+        .from('post_release_verifications')
+        .insert({
+          id: prvBadDepId,
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          deployment_id: depBId,
+          status: 'QUEUED',
+          health_state: 'UNKNOWN',
+        })
+        .select('id');
+      expect(badDepIns).toBeNull();
+      expect(badDepErr?.code).toBe('42501');
+
+      // Negative 2: UPDATE reassigning deployment_id to Tenant B deployment UUID rejected
+      const { data: badDepUp, error: badDepUpErr } = await tenantAClient
+        .from('post_release_verifications')
+        .update({ deployment_id: depBId })
+        .eq('id', prvUuidId)
+        .select('id');
+      expect(badDepUp === null || badDepUp.length === 0).toBe(true);
+      expect(badDepUpErr?.code).toBe('42501');
+
+      const { data: intactPrv } = await adminClient
+        .from('post_release_verifications')
+        .select('deployment_id')
+        .eq('id', prvUuidId)
+        .single();
+      expect(intactPrv?.deployment_id).toBe(depAId);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 37: P83A-FIND-04 — deployments/test_runs SELECT & release_scores run org alignment
+    // --------------------------------------------------------------------------
+    it('37. Deployments SELECT, test_runs SELECT, and release_scores SELECT reject project/org mismatches', async () => {
+      const alignedDepId = crypto.randomUUID();
+      const mismatchedDepId = crypto.randomUUID();
+      const nullRunOnOrgId = crypto.randomUUID();
+      const mismatchedRunId = crypto.randomUUID();
+      const alignedScoreId = crypto.randomUUID();
+      const mismatchedRunScoreId = crypto.randomUUID();
+
+      fixtureRegistry.recordDeployment(alignedDepId);
+      fixtureRegistry.recordDeployment(mismatchedDepId);
+      fixtureRegistry.recordTestRun(nullRunOnOrgId);
+      fixtureRegistry.recordTestRun(mismatchedRunId);
+      fixtureRegistry.recordReleaseScore(alignedScoreId);
+      fixtureRegistry.recordReleaseScore(mismatchedRunScoreId);
+
+      // Admin injects simulated legacy/corrupted rows to validate SELECT RLS enforcement
+      await adminClient.from('deployments').insert([
+        {
+          id: alignedDepId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          environment_id: testEnvironmentAId,
+          commit_sha: 'sha_dep_ok',
+          provider: 'GENERIC',
+          status: 'SUCCEEDED',
+          trigger: 'MANUAL',
+        },
+        {
+          id: mismatchedDepId,
+          organization_id: testOrgAId,
+          project_id: testProjectBId,
+          environment_id: testEnvironmentBId,
+          commit_sha: 'sha_dep_mismatch',
+          provider: 'GENERIC',
+          status: 'SUCCEEDED',
+          trigger: 'MANUAL',
+        },
+      ]);
+
+      await adminClient.from('test_runs').insert([
+        {
+          id: nullRunOnOrgId,
+          organization_id: null,
+          project_id: testProjectAId,
+          trigger_type: 'manual',
+          status: 'passed',
+          created_by: userAId,
+        },
+        {
+          id: mismatchedRunId,
+          organization_id: testOrgBId,
+          project_id: testProjectAId,
+          trigger_type: 'manual',
+          status: 'passed',
+          created_by: userBId,
+        },
+      ]);
+
+      await adminClient.from('release_scores').insert([
+        {
+          id: alignedScoreId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          test_run_id: testRunAId,
+          overall_score: 90,
+          functionality_score: 90,
+          ui_score: 90,
+          responsive_score: 90,
+          performance_score: 90,
+          accessibility_score: 90,
+          security_score: 90,
+          recommendation: 'GO',
+          risk_level: 'LOW',
+          confidence_level: 'HIGH',
+          scoring_version: 'v1',
+          blockers_count: 0,
+          reliability_score: 90,
+          coverage_score: 90,
+        },
+        {
+          id: mismatchedRunScoreId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          test_run_id: mismatchedRunId,
+          overall_score: 50,
+          functionality_score: 50,
+          ui_score: 50,
+          responsive_score: 50,
+          performance_score: 50,
+          accessibility_score: 50,
+          security_score: 50,
+          recommendation: 'NO_GO',
+          risk_level: 'HIGH',
+          confidence_level: 'LOW',
+          scoring_version: 'v1',
+          blockers_count: 2,
+          reliability_score: 50,
+          coverage_score: 50,
+        },
+      ]);
+
+      // Tenant A sees aligned deployment and score, but mismatched rows are strictly hidden
+      const { data: depRes } = await tenantAClient
+        .from('deployments')
+        .select('id')
+        .in('id', [alignedDepId, mismatchedDepId]);
+      expect(depRes?.map((r) => r.id)).toEqual([alignedDepId]);
+
+      const { data: runRes } = await tenantAClient
+        .from('test_runs')
+        .select('id')
+        .in('id', [testRunAId, nullRunOnOrgId, mismatchedRunId]);
+      expect(runRes?.map((r) => r.id)).toEqual([testRunAId]);
+
+      const { data: scoreRes } = await tenantAClient
+        .from('release_scores')
+        .select('id')
+        .in('id', [alignedScoreId, mismatchedRunScoreId]);
+      expect(scoreRes?.map((r) => r.id)).toEqual([alignedScoreId]);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 38: P83A-FIND-05 & Inactive Membership on Newly Hardened Tables
+    // --------------------------------------------------------------------------
+    it('38. Least-privilege anon restrictions and suspended membership denial hold across newly hardened tables', async () => {
+      // 1. Anon writes on restricted tables fail cleanly (42501), while SELECT on client tables still returns [] without error
+      const { error: anonSecInsErr } = await unauthenticatedClient.from('credential_secrets').insert({
+        id: crypto.randomUUID(),
+        credential_id: testCredentialAId,
+        encrypted_data: 'anon_bad',
+        iv: 'iv',
+        auth_tag: 'tag',
+      });
+      expect(anonSecInsErr?.code).toBe('42501');
+
+      const { error: anonScoreInsErr } = await unauthenticatedClient.from('release_scores').insert({
+        id: crypto.randomUUID(),
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        test_run_id: testRunAId,
+        overall_score: 100,
+        functionality_score: 100,
+        ui_score: 100,
+        responsive_score: 100,
+        performance_score: 100,
+        accessibility_score: 100,
+        security_score: 100,
+        recommendation: 'GO',
+        risk_level: 'LOW',
+        confidence_level: 'HIGH',
+        scoring_version: 'v1',
+        blockers_count: 0,
+        reliability_score: 100,
+        coverage_score: 100,
+      });
+      expect(anonScoreInsErr?.code).toBe('42501');
+
+      for (const tbl of ['project_environments', 'project_sources', 'fix_remediations', 'qa_campaigns', 'deployments']) {
+        const { data, error } = await unauthenticatedClient.from(tbl).select('id').limit(5);
+        expect(error).toBeNull();
+        expect(data).toHaveLength(0);
+      }
+
+      // 2. Suspended Org A member cannot read or write newly hardened tables
+      if (preflight.config?.isLocal) {
+        const suspUserId = `user_local_suspended_84_${crypto.randomUUID().slice(0, 8)}`;
+        fixtureRegistry.recordMembership(testOrgAId, suspUserId);
+        await adminClient.from('organization_memberships').insert({
+          organization_id: testOrgAId,
+          clerk_user_id: suspUserId,
+          role: 'admin',
+          status: 'suspended',
+        });
+
+        const localSecret =
+          process.env.LOCAL_SUPABASE_JWT_SECRET?.trim() ||
+          process.env.SUPABASE_JWT_SECRET?.trim() ||
+          DEFAULT_LOCAL_JWT_SECRET;
+        const now = Math.floor(Date.now() / 1000);
+        const suspClient = createClient(preflight.config.url, preflight.config.anonKey, {
+          auth: { persistSession: false },
+          global: {
+            headers: {
+              Authorization: `Bearer ${signHs256Jwt(
+                {
+                  sub: suspUserId,
+                  org_id: preflight.config.tenantA.orgId,
+                  role: 'authenticated',
+                  aud: 'authenticated',
+                  exp: now + 3600,
+                  iat: now,
+                },
+                localSecret
+              )}`,
+            },
+          },
+        });
+
+        const { data: suspEnvs } = await suspClient.from('project_environments').select('id').eq('project_id', testProjectAId);
+        expect(suspEnvs).toHaveLength(0);
+        const { data: suspSrcs } = await suspClient.from('project_sources').select('id').eq('project_id', testProjectAId);
+        expect(suspSrcs).toHaveLength(0);
+        const { data: suspCamps } = await suspClient.from('qa_campaigns').select('id').eq('project_id', testProjectAId);
+        expect(suspCamps).toHaveLength(0);
+        const { data: suspFixes } = await suspClient.from('fix_remediations').select('id').eq('project_id', testProjectAId);
+        expect(suspFixes).toHaveLength(0);
+        const { data: suspRuns } = await suspClient.from('test_runs').select('id').eq('id', testRunAId);
+        expect(suspRuns).toHaveLength(0);
+
+        const { error: suspEnvInsErr } = await suspClient.from('project_environments').insert({
+          id: crypto.randomUUID(),
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          name: 'Suspended Env Attempt',
+          slug: `susp-env-${crypto.randomUUID().slice(0, 6)}`,
+          type: 'STAGING',
+          base_url: 'https://susp.example.com',
+          status: 'ACTIVE',
+          health_status: 'HEALTHY',
+        });
+        expect(suspEnvInsErr?.code).toBe('42501');
+      }
     });
   });
 });

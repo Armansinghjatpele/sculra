@@ -332,7 +332,11 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       registry.recordOrg('org-1');
       registry.recordMembership('org-1', 'user-1');
       registry.recordProject('proj-1');
+      registry.recordProjectSource('src-1');
       registry.recordTestRun('run-1');
+      registry.recordIssue('iss-1');
+      registry.recordIssueRemediationAnalysis('diag-1');
+      registry.recordFixRemediation('fix-1');
       registry.recordEnvironment('env-1');
       registry.recordDeployment('dep-1');
       registry.recordRelease('rel-1');
@@ -378,7 +382,14 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       expect(cleanedTables.indexOf('release_scores')).toBeLessThan(cleanedTables.indexOf('test_runs'));
       expect(cleanedTables.indexOf('release_gate_decisions')).toBeLessThan(cleanedTables.indexOf('release_gate_policies'));
       expect(cleanedTables.indexOf('release_checks')).toBeLessThan(cleanedTables.indexOf('releases'));
+      expect(cleanedTables.indexOf('human_approvals')).toBeLessThan(cleanedTables.indexOf('fix_remediations'));
+      expect(cleanedTables.indexOf('fix_remediations')).toBeLessThan(cleanedTables.indexOf('issue_remediation_analyses'));
+      expect(cleanedTables.indexOf('issue_remediation_analyses')).toBeLessThan(cleanedTables.indexOf('issues'));
+      expect(cleanedTables.indexOf('fix_remediations')).toBeLessThan(cleanedTables.indexOf('qa_campaigns'));
+      expect(cleanedTables.indexOf('fix_remediations')).toBeLessThan(cleanedTables.indexOf('test_runs'));
       expect(cleanedTables.indexOf('releases')).toBeLessThan(cleanedTables.indexOf('project_environments'));
+      expect(cleanedTables.indexOf('project_environments')).toBeLessThan(cleanedTables.indexOf('project_sources'));
+      expect(cleanedTables.indexOf('project_sources')).toBeLessThan(cleanedTables.indexOf('projects'));
       expect(cleanedTables.indexOf('project_environments')).toBeLessThan(cleanedTables.indexOf('credential_records'));
       expect(cleanedTables.indexOf('credential_secrets')).toBeLessThan(cleanedTables.indexOf('credential_records'));
       expect(cleanedTables.indexOf('credential_rotations')).toBeLessThan(cleanedTables.indexOf('credential_records'));

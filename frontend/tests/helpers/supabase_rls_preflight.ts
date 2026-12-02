@@ -722,6 +722,9 @@ export class TestFixtureRegistry {
   private postReleaseVerifications: string[] = [];
   private releaseScores: string[] = [];
   private qaCampaigns: string[] = [];
+  private projectSources: string[] = [];
+  private fixRemediations: string[] = [];
+  private issueRemediationAnalyses: string[] = [];
 
   recordOrg(id: string) {
     this.organizations.push(id);
@@ -819,12 +822,26 @@ export class TestFixtureRegistry {
     this.qaCampaigns.push(id);
   }
 
+  recordProjectSource(id: string) {
+    this.projectSources.push(id);
+  }
+
+  recordFixRemediation(id: string) {
+    this.fixRemediations.push(id);
+  }
+
+  recordIssueRemediationAnalysis(id: string) {
+    this.issueRemediationAnalyses.push(id);
+  }
+
   private getOrderedTableSpecs(): { ids: string[]; table: string; label: string; column: string }[] {
     return [
       { ids: this.preferences, table: 'notification_preferences', label: 'Notification preferences', column: 'project_id' },
       { ids: this.incidents, table: 'notification_incidents', label: 'Notification incidents', column: 'id' },
-      { ids: this.issues, table: 'issues', label: 'Issues', column: 'id' },
       { ids: this.humanApprovals, table: 'human_approvals', label: 'Human approvals', column: 'id' },
+      { ids: this.fixRemediations, table: 'fix_remediations', label: 'Fix remediations', column: 'id' },
+      { ids: this.issueRemediationAnalyses, table: 'issue_remediation_analyses', label: 'Issue remediation analyses', column: 'id' },
+      { ids: this.issues, table: 'issues', label: 'Issues', column: 'id' },
       { ids: this.releaseGateApprovals, table: 'release_gate_approvals', label: 'Release gate approvals', column: 'id' },
       { ids: this.releaseImpacts, table: 'release_impacts', label: 'Release impacts', column: 'id' },
       { ids: this.postReleaseVerifications, table: 'post_release_verifications', label: 'Post release verifications', column: 'id' },
@@ -837,6 +854,7 @@ export class TestFixtureRegistry {
       { ids: this.qaCampaigns, table: 'qa_campaigns', label: 'QA campaigns', column: 'id' },
       { ids: this.deployments, table: 'deployments', label: 'Deployments', column: 'id' },
       { ids: this.environments, table: 'project_environments', label: 'Project environments', column: 'id' },
+      { ids: this.projectSources, table: 'project_sources', label: 'Project sources', column: 'id' },
       { ids: this.credentialAccessLogs, table: 'credential_access_logs', label: 'Credential access logs', column: 'id' },
       { ids: this.credentialRotations, table: 'credential_rotations', label: 'Credential rotations', column: 'id' },
       { ids: this.credentialSecrets, table: 'credential_secrets', label: 'Credential secrets', column: 'id' },
