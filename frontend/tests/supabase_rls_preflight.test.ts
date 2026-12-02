@@ -332,6 +332,7 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       registry.recordOrg('org-1');
       registry.recordMembership('org-1', 'user-1');
       registry.recordProject('proj-1');
+      registry.recordTestRun('run-1');
       registry.recordEnvironment('env-1');
       registry.recordDeployment('dep-1');
       registry.recordRelease('rel-1');
@@ -340,6 +341,9 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       registry.recordReleaseGateApproval('gapp-1');
       registry.recordHumanApproval('happ-1');
       registry.recordReleaseImpact('imp-1');
+      registry.recordPostReleaseVerification('prv-1');
+      registry.recordReleaseScore('rsc-1');
+      registry.recordQaCampaign('camp-1');
       registry.recordReleaseCheck('chk-1');
       registry.recordReleaseDecision('rdec-1');
       registry.recordCredentialRecord('cred-1');
@@ -370,6 +374,8 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       const cleanRes = await registry.cleanup(mockAdminClient);
       expect(cleanRes.success).toBe(true);
       expect(cleanedTables.indexOf('release_gate_approvals')).toBeLessThan(cleanedTables.indexOf('release_gate_decisions'));
+      expect(cleanedTables.indexOf('post_release_verifications')).toBeLessThan(cleanedTables.indexOf('qa_campaigns'));
+      expect(cleanedTables.indexOf('release_scores')).toBeLessThan(cleanedTables.indexOf('test_runs'));
       expect(cleanedTables.indexOf('release_gate_decisions')).toBeLessThan(cleanedTables.indexOf('release_gate_policies'));
       expect(cleanedTables.indexOf('release_checks')).toBeLessThan(cleanedTables.indexOf('releases'));
       expect(cleanedTables.indexOf('releases')).toBeLessThan(cleanedTables.indexOf('project_environments'));

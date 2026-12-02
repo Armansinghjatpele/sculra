@@ -1346,6 +1346,25 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
       .eq('id', disposableCredId);
     expect(deleteOwnErr).toBeNull();
 
+    // Positive control: Org A admin can create org-wide credential with project_id = null
+    const orgWideCredId = crypto.randomUUID();
+    fixtureRegistry.recordCredentialRecord(orgWideCredId);
+    const { data: orgWideCred, error: orgWideErr } = await tenantAClient
+      .from('credential_records')
+      .insert({
+        id: orgWideCredId,
+        organization_id: testOrgAId,
+        project_id: null,
+        provider: 'OPENAI',
+        credential_type: 'OPENAI_API_KEY',
+        display_name: 'Org-Wide Synthetic Credential',
+        created_by: userAId,
+      })
+      .select('id, project_id');
+    expect(orgWideErr).toBeNull();
+    expect(orgWideCred).toHaveLength(1);
+    expect(orgWideCred![0].project_id).toBeNull();
+
     // Negative control: Cross-tenant confidentiality (Tenant A and Personal User C cannot read Tenant B or Org A)
     const { data: crossCredB, error: crossReadErr } = await tenantAClient
       .from('credential_records')
@@ -1529,6 +1548,14 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
       updateBlocked: true,
       tenantBHidden: true,
     });
+
+    const { data: intactDispCred } = await adminClient
+      .from('credential_records')
+      .select('project_id, organization_id')
+      .eq('id', disposableValidCredId)
+      .single();
+    expect(intactDispCred?.project_id).toBe(testProjectAId);
+    expect(intactDispCred?.organization_id).toBe(testOrgAId);
   });
 
   // ----------------------------------------------------------------------------
@@ -2146,6 +2173,14 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         insertBlocked: true,
         updateBlocked: true,
       });
+
+      const { data: intactHum } = await adminClient
+        .from('human_approvals')
+        .select('project_id, organization_id')
+        .eq('id', disposableHumId)
+        .single();
+      expect(intactHum?.project_id).toBe(testProjectAId);
+      expect(intactHum?.organization_id).toBe(testOrgAId);
     });
 
     // --------------------------------------------------------------------------
@@ -2195,6 +2230,14 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         insertBlocked: true,
         updateBlocked: true,
       });
+
+      const { data: intactGateApp } = await adminClient
+        .from('release_gate_approvals')
+        .select('project_id, organization_id')
+        .eq('id', disposableGateAppId)
+        .single();
+      expect(intactGateApp?.project_id).toBe(testProjectAId);
+      expect(intactGateApp?.organization_id).toBe(testOrgAId);
     });
 
     // --------------------------------------------------------------------------
@@ -2394,6 +2437,14 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         updateBlocked: true,
         tenantBHidden: true,
       });
+
+      const { data: intactImp } = await adminClient
+        .from('release_impacts')
+        .select('project_id, organization_id')
+        .eq('id', disposableImpId)
+        .single();
+      expect(intactImp?.project_id).toBe(testProjectAId);
+      expect(intactImp?.organization_id).toBe(testOrgAId);
     });
 
     // --------------------------------------------------------------------------
@@ -2443,6 +2494,14 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         insertBlocked: true,
         updateBlocked: true,
       });
+
+      const { data: intactDec } = await adminClient
+        .from('release_gate_decisions')
+        .select('project_id, organization_id')
+        .eq('id', disposableDecId)
+        .single();
+      expect(intactDec?.project_id).toBe(testProjectAId);
+      expect(intactDec?.organization_id).toBe(testOrgAId);
     });
 
     // --------------------------------------------------------------------------
@@ -2607,6 +2666,14 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         insertNullOrgOnOrgProjectBlocked: true,
         updateProjectMismatchBlocked: true,
       });
+
+      const { data: intactRel } = await adminClient
+        .from('releases')
+        .select('project_id, organization_id')
+        .eq('id', disposableRelId)
+        .single();
+      expect(intactRel?.project_id).toBe(testProjectAId);
+      expect(intactRel?.organization_id).toBe(testOrgAId);
     });
 
     // --------------------------------------------------------------------------
@@ -2671,6 +2738,14 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         insertNullOrgOnOrgProjectBlocked: true,
         updateProjectMismatchBlocked: true,
       });
+
+      const { data: intactChk } = await adminClient
+        .from('release_checks')
+        .select('project_id, organization_id')
+        .eq('id', disposableChkId)
+        .single();
+      expect(intactChk?.project_id).toBe(testProjectAId);
+      expect(intactChk?.organization_id).toBe(testOrgAId);
     });
 
     // --------------------------------------------------------------------------
@@ -2801,6 +2876,385 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         insertProjectMismatchBlocked: true,
         insertNullOrgOnOrgProjectBlocked: true,
       });
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 30: Adjacent A — post_release_verifications isolation & alignment
+    // --------------------------------------------------------------------------
+    it('30. Post-release verifications enforce tenant isolation and project/organization/campaign alignment', async () => {
+      const campAId = crypto.randomUUID();
+      const campBId = crypto.randomUUID();
+      fixtureRegistry.recordQaCampaign(campAId);
+      fixtureRegistry.recordQaCampaign(campBId);
+      await adminClient.from('qa_campaigns').insert([
+        { id: campAId, project_id: testProjectAId, organization_id: testOrgAId, status: 'QUEUED', objective: 'regression' },
+        { id: campBId, project_id: testProjectBId, organization_id: testOrgBId, status: 'QUEUED', objective: 'regression' },
+      ]);
+
+      const prvAId = crypto.randomUUID();
+      const prvBId = crypto.randomUUID();
+      fixtureRegistry.recordPostReleaseVerification(prvAId);
+      fixtureRegistry.recordPostReleaseVerification(prvBId);
+      await adminClient.from('post_release_verifications').insert([
+        {
+          id: prvAId,
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          deployment_id: 'dep_a_1',
+          campaign_id: campAId,
+          status: 'QUEUED',
+          health_state: 'UNKNOWN',
+        },
+        {
+          id: prvBId,
+          project_id: testProjectBId,
+          organization_id: testOrgBId,
+          deployment_id: 'dep_b_1',
+          campaign_id: campBId,
+          status: 'QUEUED',
+          health_state: 'UNKNOWN',
+        },
+      ]);
+
+      // Positive control: Tenant A reads, creates, and updates aligned verification
+      const { data: ownPrv } = await tenantAClient.from('post_release_verifications').select('id').eq('id', prvAId);
+      expect(ownPrv).toHaveLength(1);
+
+      const newPrvId = crypto.randomUUID();
+      fixtureRegistry.recordPostReleaseVerification(newPrvId);
+      const { error: insOwnErr } = await tenantAClient.from('post_release_verifications').insert({
+        id: newPrvId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        deployment_id: 'dep_a_2',
+        campaign_id: campAId,
+        status: 'QUEUED',
+        health_state: 'HEALTHY',
+      });
+      expect(insOwnErr).toBeNull();
+
+      const { data: upOwnPrv, error: upOwnErr } = await tenantAClient
+        .from('post_release_verifications')
+        .update({ status: 'COMPLETED' })
+        .eq('id', newPrvId)
+        .select('status');
+      expect(upOwnErr).toBeNull();
+      expect(upOwnPrv![0].status).toBe('COMPLETED');
+
+      // Negative controls: Tenant A cannot read/update Tenant B verification, nor mismatch org/campaign/NULL
+      const { data: crossPrvB } = await tenantAClient.from('post_release_verifications').select('id').eq('id', prvBId);
+      expect(crossPrvB).toHaveLength(0);
+
+      const { data: upCrossPrvB } = await tenantAClient
+        .from('post_release_verifications')
+        .update({ status: 'FAILED' })
+        .eq('id', prvBId)
+        .select('id');
+      expect(upCrossPrvB).toHaveLength(0);
+
+      const mismatchOrgPrvId = crypto.randomUUID();
+      const nullOrgPrvId = crypto.randomUUID();
+      const mismatchCampPrvId = crypto.randomUUID();
+      fixtureRegistry.recordPostReleaseVerification(mismatchOrgPrvId);
+      fixtureRegistry.recordPostReleaseVerification(nullOrgPrvId);
+      fixtureRegistry.recordPostReleaseVerification(mismatchCampPrvId);
+
+      const { data: badOrgIns, error: badOrgErr } = await tenantAClient
+        .from('post_release_verifications')
+        .insert({
+          id: mismatchOrgPrvId,
+          project_id: testProjectAId,
+          organization_id: testOrgBId,
+          deployment_id: 'dep_bad_org',
+          status: 'QUEUED',
+          health_state: 'UNKNOWN',
+        })
+        .select('id');
+      expect(badOrgIns).toBeNull();
+      expect(badOrgErr?.code).toBe('42501');
+
+      const { data: badNullIns, error: badNullErr } = await tenantAClient
+        .from('post_release_verifications')
+        .insert({
+          id: nullOrgPrvId,
+          project_id: testProjectAId,
+          organization_id: null,
+          deployment_id: 'dep_bad_null',
+          status: 'QUEUED',
+          health_state: 'UNKNOWN',
+        })
+        .select('id');
+      expect(badNullIns).toBeNull();
+      expect(badNullErr?.code).toBe('42501');
+
+      const { data: badCampIns, error: badCampErr } = await tenantAClient
+        .from('post_release_verifications')
+        .insert({
+          id: mismatchCampPrvId,
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          deployment_id: 'dep_bad_camp',
+          campaign_id: campBId,
+          status: 'QUEUED',
+          health_state: 'UNKNOWN',
+        })
+        .select('id');
+      expect(badCampIns).toBeNull();
+      expect(badCampErr?.code).toBe('42501');
+
+      const { data: badUpPrv } = await tenantAClient
+        .from('post_release_verifications')
+        .update({ organization_id: testOrgBId })
+        .eq('id', prvAId)
+        .select('id');
+      expect(badUpPrv === null || badUpPrv.length === 0).toBe(true);
+
+      const { data: intactPrvA } = await adminClient
+        .from('post_release_verifications')
+        .select('organization_id, project_id')
+        .eq('id', prvAId)
+        .single();
+      expect(intactPrvA?.organization_id).toBe(testOrgAId);
+      expect(intactPrvA?.project_id).toBe(testProjectAId);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 31: Adjacent B — release_scores alignment & personal isolation
+    // --------------------------------------------------------------------------
+    it('31. Release scores enforce project/organization alignment and protect personal vs org boundaries', async () => {
+      const persRunCId = crypto.randomUUID();
+      fixtureRegistry.recordTestRun(persRunCId);
+      await adminClient.from('test_runs').insert({
+        id: persRunCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        trigger_type: 'manual',
+        status: 'passed',
+        created_by: userCId,
+      });
+
+      const scoreAId = crypto.randomUUID();
+      const scoreBId = crypto.randomUUID();
+      const scorePersCId = crypto.randomUUID();
+      const scoreNullOnOrgId = crypto.randomUUID();
+      const scoreMismatchedId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseScore(scoreAId);
+      fixtureRegistry.recordReleaseScore(scoreBId);
+      fixtureRegistry.recordReleaseScore(scorePersCId);
+      fixtureRegistry.recordReleaseScore(scoreNullOnOrgId);
+      fixtureRegistry.recordReleaseScore(scoreMismatchedId);
+
+      const baseScoreFields = {
+        overall_score: 92,
+        functionality_score: 95,
+        ui_score: 90,
+        responsive_score: 91,
+        performance_score: 90,
+        accessibility_score: 92,
+        security_score: 94,
+      };
+
+      const { error: rsSetupErr } = await adminClient.from('release_scores').insert([
+        { id: scoreAId, organization_id: testOrgAId, project_id: testProjectAId, test_run_id: testRunAId, ...baseScoreFields },
+        { id: scoreBId, organization_id: testOrgBId, project_id: testProjectBId, test_run_id: testRunBId, ...baseScoreFields },
+        { id: scorePersCId, organization_id: null, project_id: testPersonalProjectCId, test_run_id: persRunCId, ...baseScoreFields },
+        { id: scoreNullOnOrgId, organization_id: null, project_id: testProjectAId, test_run_id: testRunAId, ...baseScoreFields },
+        { id: scoreMismatchedId, organization_id: testOrgAId, project_id: testProjectBId, test_run_id: testRunBId, ...baseScoreFields },
+      ]);
+      expect(rsSetupErr).toBeNull();
+
+      // Positive controls: Tenant A sees scoreAId; Personal User C sees scorePersCId
+      const { data: ownScoreA } = await tenantAClient.from('release_scores').select('id').eq('id', scoreAId);
+      expect(ownScoreA).toHaveLength(1);
+
+      const { data: ownScoreC } = await personalUserCClient.from('release_scores').select('id').eq('id', scorePersCId);
+      expect(ownScoreC).toHaveLength(1);
+
+      // Negative controls: Tenant A cannot see Tenant B, Personal C, NULL-org on org project, or mismatched score
+      const { data: forbiddenToA } = await tenantAClient
+        .from('release_scores')
+        .select('id')
+        .in('id', [scoreBId, scorePersCId, scoreNullOnOrgId, scoreMismatchedId]);
+      expect(forbiddenToA).toHaveLength(0);
+
+      // Personal User C and anon cannot see org scores
+      for (const client of [personalUserCClient, unauthenticatedClient]) {
+        const { data: orgScores } = await client
+          .from('release_scores')
+          .select('id')
+          .in('id', [scoreAId, scoreBId]);
+        expect(orgScores).toHaveLength(0);
+      }
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 32: Inactive membership blocking & cross-tenant linked FK checks
+    // --------------------------------------------------------------------------
+    it('32. Inactive memberships cannot authorize access and cross-tenant linked references are rejected', async () => {
+      // 1. Verify suspended membership cannot access credentials or release gate tables
+      if (preflight.config?.isLocal) {
+        const suspendedUserId = `user_local_suspended_${crypto.randomUUID().slice(0, 8)}`;
+        const localSecret =
+          process.env.LOCAL_SUPABASE_JWT_SECRET?.trim() ||
+          process.env.SUPABASE_JWT_SECRET?.trim() ||
+          DEFAULT_LOCAL_JWT_SECRET;
+        const now = Math.floor(Date.now() / 1000);
+        const suspendedJwt = signHs256Jwt(
+          {
+            sub: suspendedUserId,
+            org_id: preflight.config.tenantA.orgId,
+            role: 'authenticated',
+            aud: 'authenticated',
+            app_metadata: { provider: 'clerk' },
+            exp: now + 86400,
+            iat: now,
+          },
+          localSecret
+        );
+        const suspendedClient = createClient(preflight.config.url, preflight.config.anonKey, {
+          auth: { persistSession: false },
+          global: { headers: { Authorization: `Bearer ${suspendedJwt}` } },
+        });
+
+        fixtureRegistry.recordMembership(testOrgAId, suspendedUserId);
+        const { error: suspMemErr } = await adminClient.from('organization_memberships').upsert([
+          { organization_id: testOrgAId, clerk_user_id: suspendedUserId, role: 'admin', status: 'suspended' },
+        ]);
+        expect(suspMemErr).toBeNull();
+
+        const { data: suspCreds } = await suspendedClient.from('credential_records').select('id').eq('id', testCredentialAId);
+        expect(suspCreds).toHaveLength(0);
+
+        const suspCredInsId = crypto.randomUUID();
+        fixtureRegistry.recordCredentialRecord(suspCredInsId);
+        const { data: suspCredIns, error: suspCredInsErr } = await suspendedClient
+          .from('credential_records')
+          .insert({
+            id: suspCredInsId,
+            organization_id: testOrgAId,
+            project_id: testProjectAId,
+            provider: 'GITHUB',
+            credential_type: 'GITHUB_TOKEN',
+            display_name: 'Suspended Admin Attempt',
+            created_by: suspendedUserId,
+          })
+          .select('id');
+        expect(suspCredIns).toBeNull();
+        expect(suspCredInsErr?.code).toBe('42501');
+
+        const { data: suspRots } = await suspendedClient.from('credential_rotations').select('id').eq('id', testCredentialRotationAId);
+        expect(suspRots).toHaveLength(0);
+
+        const { data: suspLogs } = await suspendedClient.from('credential_access_logs').select('id').eq('id', testCredentialAccessLogAId);
+        expect(suspLogs).toHaveLength(0);
+
+        const { data: suspGateApps } = await suspendedClient.from('release_gate_approvals').select('id').eq('id', testGateApprovalAId);
+        expect(suspGateApps).toHaveLength(0);
+
+        const { data: suspImps } = await suspendedClient.from('release_impacts').select('id').eq('id', testReleaseImpactAId);
+        expect(suspImps).toHaveLength(0);
+      }
+
+      // 2. Verify cross-tenant linked FK rejections even when row organization_id & project_id belong to Tenant A
+      const badDecRefAppId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGateApproval(badDecRefAppId);
+      const { data: badDecApp, error: badDecAppErr } = await tenantAClient
+        .from('release_gate_approvals')
+        .insert({
+          id: badDecRefAppId,
+          decision_id: testGateDecisionBId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          status: 'PENDING',
+          requester_id: userAId,
+          expires_at: futureExpiry,
+        })
+        .select('id');
+      expect(badDecApp).toBeNull();
+      expect(badDecAppErr?.code).toBe('42501');
+
+      const badEnvRefRelId = crypto.randomUUID();
+      fixtureRegistry.recordRelease(badEnvRefRelId);
+      const { data: badEnvRel, error: badEnvRelErr } = await tenantAClient
+        .from('releases')
+        .insert({
+          id: badEnvRefRelId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          environment_id: testEnvironmentBId,
+          version: 'v9.9.9-badenv',
+          commit_sha: 'sha_badenv',
+          status: 'DRAFT',
+        })
+        .select('id');
+      expect(badEnvRel).toBeNull();
+      expect(badEnvRelErr?.code).toBe('42501');
+
+      const badPrevRelId = crypto.randomUUID();
+      fixtureRegistry.recordRelease(badPrevRelId);
+      const { data: badPrevRel, error: badPrevRelErr } = await tenantAClient
+        .from('releases')
+        .insert({
+          id: badPrevRelId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          environment_id: testEnvironmentAId,
+          previous_release_id: testReleaseBId,
+          version: 'v9.9.9-badprev',
+          commit_sha: 'sha_badprev',
+          status: 'DRAFT',
+        })
+        .select('id');
+      expect(badPrevRel).toBeNull();
+      expect(badPrevRelErr?.code).toBe('42501');
+
+      const badRelRefChkId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseCheck(badRelRefChkId);
+      const { data: badRelChk, error: badRelChkErr } = await tenantAClient
+        .from('release_checks')
+        .insert({
+          id: badRelRefChkId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseBId,
+          policy_level: 'STANDARD',
+          status: 'QUEUED',
+        })
+        .select('id');
+      expect(badRelChk).toBeNull();
+      expect(badRelChkErr?.code).toBe('42501');
+
+      const badRelRefDecId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseDecision(badRelRefDecId);
+      const { data: badRelDec, error: badRelDecErr } = await tenantAClient
+        .from('release_decisions')
+        .insert({
+          id: badRelRefDecId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseBId,
+          decision: 'APPROVE',
+          decided_by: userAId,
+          decided_by_role: 'admin',
+        })
+        .select('id');
+      expect(badRelDec).toBeNull();
+      expect(badRelDecErr?.code).toBe('42501');
+
+      // 3. Verify release_decisions remains immutable to client UPDATE
+      const { data: upRelDec } = await tenantAClient
+        .from('release_decisions')
+        .update({ decision: 'BLOCK' })
+        .eq('id', testReleaseDecisionAId)
+        .select('id');
+      expect(upRelDec).toHaveLength(0);
+
+      const { data: intactRelDec } = await adminClient
+        .from('release_decisions')
+        .select('decision')
+        .eq('id', testReleaseDecisionAId)
+        .single();
+      expect(intactRelDec?.decision).toBe('APPROVE');
     });
   });
 });
