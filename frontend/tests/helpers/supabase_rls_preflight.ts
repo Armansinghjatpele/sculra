@@ -4,6 +4,7 @@
 // ==============================================================================
 
 import crypto from 'crypto';
+import { execFileSync } from 'child_process';
 import { SupabaseClient } from '@supabase/supabase-js';
 
 export const DEFAULT_LOCAL_SUPABASE_URL = 'http://127.0.0.1:54321';
@@ -68,6 +69,83 @@ export function queryLocalDatabaseProvenance(): DatabaseProvenance | null {
       serverVersion: parsed.server_version,
       containerImage,
     };
+  } catch {
+    return null;
+  }
+}
+
+export interface LocalSecurityCatalogAudit {
+  publicTablesCount: number;
+  publicPoliciesCount: number;
+  publicServiceRolePoliciesCount: number;
+  duplicatePoliciesCount: number;
+  clientDdlGrantsRemaining: number;
+  anonWriteGrantsRemaining: number;
+  workerRpcGrants: {
+    name: string;
+    anonExec: boolean;
+    authExec: boolean;
+    srvExec: boolean;
+  }[];
+}
+
+/**
+ * Inspects local PostgreSQL catalog security posture (policy scoping, grants, and worker RPC ACLs).
+ * Runs exclusively against the local `supabase_db_sculra` Docker container.
+ */
+export function queryLocalSecurityCatalogAudit(): LocalSecurityCatalogAudit | null {
+  try {
+    const sql = `
+      SELECT json_build_object(
+        'publicTablesCount', (SELECT count(*) FROM pg_tables WHERE schemaname = 'public'),
+        'publicPoliciesCount', (SELECT count(*) FROM pg_policies WHERE schemaname = 'public'),
+        'publicServiceRolePoliciesCount', (
+          SELECT count(*) FROM pg_policies
+          WHERE schemaname = 'public'
+            AND 'public' = ANY(roles)
+            AND (qual LIKE '%service_role%' OR with_check LIKE '%service_role%')
+        ),
+        'duplicatePoliciesCount', (
+          SELECT count(*) FROM (
+            SELECT tablename, cmd, policyname
+            FROM pg_policies
+            WHERE schemaname = 'public'
+            GROUP BY tablename, cmd, policyname
+            HAVING count(*) > 1
+          ) d
+        ),
+        'clientDdlGrantsRemaining', (
+          SELECT count(*) FROM information_schema.role_table_grants
+          WHERE table_schema = 'public'
+            AND grantee IN ('PUBLIC', 'anon', 'authenticated')
+            AND privilege_type IN ('TRUNCATE', 'TRIGGER', 'REFERENCES')
+        ),
+        'anonWriteGrantsRemaining', (
+          SELECT count(*) FROM information_schema.role_table_grants
+          WHERE table_schema = 'public'
+            AND grantee IN ('PUBLIC', 'anon')
+            AND privilege_type IN ('INSERT', 'UPDATE', 'DELETE')
+        ),
+        'workerRpcGrants', (
+          SELECT COALESCE(json_agg(json_build_object(
+            'name', p.proname,
+            'anonExec', has_function_privilege('anon', p.oid, 'EXECUTE'),
+            'authExec', has_function_privilege('authenticated', p.oid, 'EXECUTE'),
+            'srvExec', has_function_privilege('service_role', p.oid, 'EXECUTE')
+          ) ORDER BY p.proname), '[]'::json)
+          FROM pg_proc p
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public'
+            AND p.proname IN ('acquire_execution_job', 'heartbeat_execution_job', 'fail_exhausted_stale_jobs')
+        )
+      )::text;
+    `.replace(/\s+/g, ' ').trim();
+    const out = execFileSync(
+      'docker',
+      ['exec', 'supabase_db_sculra', 'psql', '-U', 'postgres', '-d', 'postgres', '-t', '-A', '-c', sql],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    return JSON.parse(out.trim()) as LocalSecurityCatalogAudit;
   } catch {
     return null;
   }
@@ -740,6 +818,18 @@ export class TestFixtureRegistry {
   private testEvidence: string[] = [];
   private sourceHealthObservations: string[] = [];
   private sourceSnapshots: string[] = [];
+  private notificationDeliveryAttempts: string[] = [];
+  private notificationDeliveries: string[] = [];
+  private notificationIncidentEvents: string[] = [];
+  private notificationSuppressions: string[] = [];
+  private changeAnalyses: string[] = [];
+  private cicdGateResults: string[] = [];
+  private cicdWebhookEvents: string[] = [];
+  private qaCampaignTasks: string[] = [];
+  private qaHistorySignals: string[] = [];
+  private reports: string[] = [];
+  private aiInsights: string[] = [];
+  private activityEvents: string[] = [];
 
   recordOrg(id: string) {
     this.organizations.push(id);
@@ -909,12 +999,72 @@ export class TestFixtureRegistry {
     this.sourceSnapshots.push(id);
   }
 
+  recordNotificationDeliveryAttempt(id: string) {
+    this.notificationDeliveryAttempts.push(id);
+  }
+
+  recordNotificationDelivery(id: string) {
+    this.notificationDeliveries.push(id);
+  }
+
+  recordNotificationIncidentEvent(id: string) {
+    this.notificationIncidentEvents.push(id);
+  }
+
+  recordNotificationSuppression(id: string) {
+    this.notificationSuppressions.push(id);
+  }
+
+  recordChangeAnalysis(id: string) {
+    this.changeAnalyses.push(id);
+  }
+
+  recordCicdGateResult(id: string) {
+    this.cicdGateResults.push(id);
+  }
+
+  recordCicdWebhookEvent(id: string) {
+    this.cicdWebhookEvents.push(id);
+  }
+
+  recordQaCampaignTask(id: string) {
+    this.qaCampaignTasks.push(id);
+  }
+
+  recordQaHistorySignal(id: string) {
+    this.qaHistorySignals.push(id);
+  }
+
+  recordReport(id: string) {
+    this.reports.push(id);
+  }
+
+  recordAiInsight(id: string) {
+    this.aiInsights.push(id);
+  }
+
+  recordActivityEvent(id: string) {
+    this.activityEvents.push(id);
+  }
+
   private getOrderedTableSpecs(): { ids: string[]; table: string; label: string; column: string }[] {
     return [
+      { ids: this.notificationDeliveryAttempts, table: 'notification_delivery_attempts', label: 'Notification delivery attempts', column: 'id' },
+      { ids: this.notificationDeliveries, table: 'notification_deliveries', label: 'Notification deliveries', column: 'id' },
       { ids: this.notifications, table: 'notifications', label: 'Notifications', column: 'id' },
       { ids: this.notificationSubscriptions, table: 'notification_subscriptions', label: 'Notification subscriptions', column: 'id' },
+      { ids: this.notificationSuppressions, table: 'notification_suppressions', label: 'Notification suppressions', column: 'id' },
       { ids: this.preferences, table: 'notification_preferences', label: 'Notification preferences', column: 'project_id' },
+      { ids: this.notificationIncidentEvents, table: 'notification_incident_events', label: 'Notification incident events', column: 'id' },
       { ids: this.incidents, table: 'notification_incidents', label: 'Notification incidents', column: 'id' },
+      { ids: this.activityEvents, table: 'activity_events', label: 'Activity events', column: 'id' },
+      { ids: this.aiInsights, table: 'ai_insights', label: 'AI insights', column: 'id' },
+      { ids: this.reports, table: 'reports', label: 'Reports', column: 'id' },
+      { ids: this.qaHistorySignals, table: 'qa_history_signals', label: 'QA history signals', column: 'id' },
+      { ids: this.qaCampaignTasks, table: 'qa_campaign_tasks', label: 'QA campaign tasks', column: 'id' },
+      { ids: this.changeAnalyses, table: 'change_analyses', label: 'Change analyses', column: 'id' },
+      { ids: this.cicdGateResults, table: 'cicd_gate_results', label: 'CICD gate results', column: 'id' },
+      { ids: this.cicdWebhookEvents, table: 'cicd_webhook_events', label: 'CICD webhook events', column: 'id' },
       { ids: this.fixEvidence, table: 'fix_evidence', label: 'Fix evidence', column: 'id' },
       { ids: this.autonomousEvents, table: 'autonomous_events', label: 'Autonomous events', column: 'id' },
       { ids: this.autonomousDecisions, table: 'autonomous_decisions', label: 'Autonomous decisions', column: 'id' },

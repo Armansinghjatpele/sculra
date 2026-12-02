@@ -20,6 +20,7 @@ import {
   TestFixtureRegistry,
   sanitizeErrorMessage,
   queryLocalDatabaseProvenance,
+  queryLocalSecurityCatalogAudit,
   signHs256Jwt,
   DEFAULT_LOCAL_JWT_SECRET,
 } from './helpers/supabase_rls_preflight';
@@ -4211,6 +4212,1388 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
           health_status: 'HEALTHY',
         });
         expect(suspEnvInsErr?.code).toBe('42501');
+      }
+    });
+  });
+
+  // ============================================================================
+  // TIER 4 — PROMPT 86 WORKER RPC LOCKDOWN & REMAINING SURFACE ISOLATION
+  // ============================================================================
+  describe('Tier 4 — Worker Execution RPC Lockdown, Remaining Tables & Least Privilege', () => {
+    const t4DepAId = crypto.randomUUID();
+    const t4DepBId = crypto.randomUUID();
+    const t4DepCId = crypto.randomUUID();
+    const t4RelAId = crypto.randomUUID();
+    const t4RelBId = crypto.randomUUID();
+    const t4RelCId = crypto.randomUUID();
+    const t4CampAId = crypto.randomUUID();
+    const t4CampBId = crypto.randomUUID();
+    const t4CampCId = crypto.randomUUID();
+    const t4SrcAId = crypto.randomUUID();
+    const t4SrcBId = crypto.randomUUID();
+    const t4SrcCId = crypto.randomUUID();
+    const t4FixAId = crypto.randomUUID();
+    const t4FixBId = crypto.randomUUID();
+    const t4GatePolAId = crypto.randomUUID();
+    const t4GatePolBId = crypto.randomUUID();
+    const t4GateDecAId = crypto.randomUUID();
+    const t4GateDecBId = crypto.randomUUID();
+    const t4PersRunCId = crypto.randomUUID();
+    const t4PersIssCId = crypto.randomUUID();
+
+    beforeAll(async () => {
+      fixtureRegistry.recordProjectSource(t4SrcAId);
+      fixtureRegistry.recordProjectSource(t4SrcBId);
+      fixtureRegistry.recordProjectSource(t4SrcCId);
+      const { error: srcErr } = await adminClient.from('project_sources').insert([
+        { id: t4SrcAId, organization_id: testOrgAId, project_id: testProjectAId, source_type: 'website', locator: 'https://t4-a.example.com' },
+        { id: t4SrcBId, organization_id: testOrgBId, project_id: testProjectBId, source_type: 'website', locator: 'https://t4-b.example.com' },
+        { id: t4SrcCId, organization_id: null, project_id: testPersonalProjectCId, source_type: 'website', locator: 'https://t4-c.example.com' },
+      ]);
+      if (srcErr) throw new Error(`Tier4 setup (project_sources): ${sanitizeErrorMessage(srcErr.message)}`);
+
+      fixtureRegistry.recordDeployment(t4DepAId);
+      fixtureRegistry.recordDeployment(t4DepBId);
+      fixtureRegistry.recordDeployment(t4DepCId);
+      const { error: depErr } = await adminClient.from('deployments').insert([
+        { id: t4DepAId, organization_id: testOrgAId, project_id: testProjectAId, environment_id: testEnvironmentAId, commit_sha: 't4_sha_a', status: 'SUCCEEDED' },
+        { id: t4DepBId, organization_id: testOrgBId, project_id: testProjectBId, environment_id: testEnvironmentBId, commit_sha: 't4_sha_b', status: 'SUCCEEDED' },
+        { id: t4DepCId, organization_id: null, project_id: testPersonalProjectCId, environment_id: testPersonalEnvironmentCId, commit_sha: 't4_sha_c', status: 'SUCCEEDED' },
+      ]);
+      if (depErr) throw new Error(`Tier4 setup (deployments): ${sanitizeErrorMessage(depErr.message)}`);
+
+      fixtureRegistry.recordRelease(t4RelAId);
+      fixtureRegistry.recordRelease(t4RelBId);
+      fixtureRegistry.recordRelease(t4RelCId);
+      const { error: relErr } = await adminClient.from('releases').insert([
+        { id: t4RelAId, organization_id: testOrgAId, project_id: testProjectAId, environment_id: testEnvironmentAId, version: 't4-v1-a', commit_sha: 't4_rel_a', status: 'READY' },
+        { id: t4RelBId, organization_id: testOrgBId, project_id: testProjectBId, environment_id: testEnvironmentBId, version: 't4-v1-b', commit_sha: 't4_rel_b', status: 'READY' },
+        { id: t4RelCId, organization_id: null, project_id: testPersonalProjectCId, environment_id: testPersonalEnvironmentCId, version: 't4-v1-c', commit_sha: 't4_rel_c', status: 'READY' },
+      ]);
+      if (relErr) throw new Error(`Tier4 setup (releases): ${sanitizeErrorMessage(relErr.message)}`);
+
+      fixtureRegistry.recordQaCampaign(t4CampAId);
+      fixtureRegistry.recordQaCampaign(t4CampBId);
+      fixtureRegistry.recordQaCampaign(t4CampCId);
+      const { error: campErr } = await adminClient.from('qa_campaigns').insert([
+        { id: t4CampAId, organization_id: testOrgAId, project_id: testProjectAId, status: 'PAUSED', objective: 'regression' },
+        { id: t4CampBId, organization_id: testOrgBId, project_id: testProjectBId, status: 'PAUSED', objective: 'regression' },
+        { id: t4CampCId, organization_id: null, project_id: testPersonalProjectCId, status: 'PAUSED', objective: 'regression' },
+      ]);
+      if (campErr) throw new Error(`Tier4 setup (qa_campaigns): ${sanitizeErrorMessage(campErr.message)}`);
+
+      fixtureRegistry.recordFixRemediation(t4FixAId);
+      fixtureRegistry.recordFixRemediation(t4FixBId);
+      const { error: fixErr } = await adminClient.from('fix_remediations').insert([
+        { id: t4FixAId, organization_id: testOrgAId, project_id: testProjectAId, issue_id: testIssueAId, requester_user_id: userAId, source_commit_sha: 'sha_fix_a', mode: 'PLAN_ONLY', status: 'REQUESTED' },
+        { id: t4FixBId, organization_id: testOrgBId, project_id: testProjectBId, issue_id: testIssueBId, requester_user_id: userBId, source_commit_sha: 'sha_fix_b', mode: 'PLAN_ONLY', status: 'REQUESTED' },
+      ]);
+      if (fixErr) throw new Error(`Tier4 setup (fix_remediations): ${sanitizeErrorMessage(fixErr.message)}`);
+
+      fixtureRegistry.recordReleaseGatePolicy(t4GatePolAId);
+      fixtureRegistry.recordReleaseGatePolicy(t4GatePolBId);
+      const { error: polErr } = await adminClient.from('release_gate_policies').insert([
+        { id: t4GatePolAId, organization_id: testOrgAId, project_id: testProjectAId, name: 'Tier4 Pol A', version: '1.0.0', rules: [] },
+        { id: t4GatePolBId, organization_id: testOrgBId, project_id: testProjectBId, name: 'Tier4 Pol B', version: '1.0.0', rules: [] },
+      ]);
+      if (polErr) throw new Error(`Tier4 setup (release_gate_policies): ${sanitizeErrorMessage(polErr.message)}`);
+
+      fixtureRegistry.recordReleaseGateDecision(t4GateDecAId);
+      fixtureRegistry.recordReleaseGateDecision(t4GateDecBId);
+      const { error: gdecErr } = await adminClient.from('release_gate_decisions').insert([
+        { id: t4GateDecAId, organization_id: testOrgAId, project_id: testProjectAId, release_id: t4RelAId, policy_id: t4GatePolAId, decision: 'PASS', evaluated_by: userAId },
+        { id: t4GateDecBId, organization_id: testOrgBId, project_id: testProjectBId, release_id: t4RelBId, policy_id: t4GatePolBId, decision: 'BLOCK', evaluated_by: userBId },
+      ]);
+      if (gdecErr) throw new Error(`Tier4 setup (release_gate_decisions): ${sanitizeErrorMessage(gdecErr.message)}`);
+
+      fixtureRegistry.recordTestRun(t4PersRunCId);
+      const { error: persRunErr } = await adminClient.from('test_runs').insert({
+        id: t4PersRunCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        status: 'passed',
+        trigger_type: 'manual',
+        created_by: userCId,
+      });
+      if (persRunErr) throw new Error(`Tier4 setup (pers test_run): ${sanitizeErrorMessage(persRunErr.message)}`);
+
+      fixtureRegistry.recordIssue(t4PersIssCId);
+      const { error: persIssErr } = await adminClient.from('issues').insert({
+        id: t4PersIssCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        test_run_id: t4PersRunCId,
+        title: 'Tier4 Personal Issue C',
+        severity: 'high',
+        category: 'functional',
+        status: 'open',
+      });
+      if (persIssErr) throw new Error(`Tier4 setup (pers issue): ${sanitizeErrorMessage(persIssErr.message)}`);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 39: P85-FIND-01 — Worker Execution RPCs Strictly Locked to service_role
+    // --------------------------------------------------------------------------
+    it('39. Worker execution RPCs reject anon and authenticated callers while service_role acquire, heartbeat, and recovery succeed', async () => {
+      const { url, anonKey, tenantA, tenantB, userC } = preflight.config!;
+
+      // Set up disposable queued run & exhausted stale run scoped to Tenant B (plus ensure source_url set)
+      await adminClient.from('projects').update({ source_url: 'https://secret-worker-b.internal/app' }).eq('id', testProjectBId);
+
+      const queuedRunBId = crypto.randomUUID();
+      const exhaustedRunBId = crypto.randomUUID();
+      fixtureRegistry.recordTestRun(queuedRunBId);
+      fixtureRegistry.recordTestRun(exhaustedRunBId);
+
+      // Pause Campaign A temporarily so acquire_execution_job TEST_RUN mode tests queuedRunBId cleanly
+      const pastIso = new Date(Date.now() - 120_000).toISOString();
+      const { error: runInsErr } = await adminClient.from('test_runs').insert([
+        {
+          id: queuedRunBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          trigger_type: 'manual',
+          status: 'queued',
+          worker_id: null,
+          attempt: 0,
+          max_attempts: 3,
+          lease_expires_at: null,
+          created_by: userBId,
+          created_at: '2020-01-01T00:00:00.000Z',
+        },
+        {
+          id: exhaustedRunBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          trigger_type: 'manual',
+          status: 'running',
+          worker_id: 'stale-worker-b',
+          attempt: 3,
+          max_attempts: 3,
+          lease_expires_at: pastIso,
+          created_by: userBId,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      expect(runInsErr).toBeNull();
+
+      async function invokeRpcPostgrest(fnName: string, bearer: string, body: Record<string, unknown>) {
+        const res = await fetch(`${url}/rest/v1/rpc/${fnName}`, {
+          method: 'POST',
+          headers: {
+            apikey: anonKey,
+            Authorization: `Bearer ${bearer}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+        const text = await res.text();
+        let parsed: any = text;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          // keep text
+        }
+        return { ok: res.ok, status: res.status, body: parsed };
+      }
+
+      const callers = [
+        { label: 'anon', token: anonKey },
+        { label: 'tenantA', token: tenantA.jwt },
+        { label: 'tenantB', token: tenantB.jwt },
+        { label: 'userC', token: userC.jwt },
+      ];
+
+      for (const caller of callers) {
+        const acqRes = await invokeRpcPostgrest('acquire_execution_job', caller.token, {
+          p_worker_id: `attacker-${caller.label}`,
+          p_lease_seconds: 120,
+          p_supported_types: ['TEST_RUN'],
+        });
+        const hbRes = await invokeRpcPostgrest('heartbeat_execution_job', caller.token, {
+          p_job_id: queuedRunBId,
+          p_job_type: 'TEST_RUN',
+          p_worker_id: `attacker-${caller.label}`,
+          p_lease_seconds: 180,
+        });
+        const failRes = await invokeRpcPostgrest('fail_exhausted_stale_jobs', caller.token, {});
+
+        for (const r of [acqRes, hbRes, failRes]) {
+          expect(r.ok).toBe(false);
+          expect([401, 403, 404]).toContain(r.status);
+          expect(['42501', 'PGRST202']).toContain(r.body?.code);
+        }
+      }
+
+      // Verify queued & exhausted Tenant B runs were completely untouched by unauthorized RPC attempts
+      const { data: queuedBefore } = await adminClient
+        .from('test_runs')
+        .select('status, worker_id')
+        .eq('id', queuedRunBId)
+        .single();
+      expect(queuedBefore?.status).toBe('queued');
+      expect(queuedBefore?.worker_id).toBeNull();
+
+      // Verify SQL fallback attempt by Tenant A cannot see or mutate Tenant B queued run
+      const { data: fallbackSelect } = await tenantAClient.from('test_runs').select('id').eq('id', queuedRunBId);
+      expect(fallbackSelect).toHaveLength(0);
+      const { data: fallbackUpdate } = await tenantAClient
+        .from('test_runs')
+        .update({ status: 'running', worker_id: 'attacker-fallback' })
+        .eq('id', queuedRunBId)
+        .select('id');
+      expect(fallbackUpdate).toHaveLength(0);
+
+      // Verify service_role worker execution RPCs remain operational
+      const legitWorkerId = `worker-p86-${crypto.randomUUID().slice(0, 6)}`;
+      const { data: acquired, error: acqSvcErr } = await adminClient.rpc('acquire_execution_job', {
+        p_worker_id: legitWorkerId,
+        p_lease_seconds: 120,
+        p_supported_types: ['TEST_RUN'],
+      });
+      expect(acqSvcErr).toBeNull();
+      expect(Array.isArray(acquired)).toBe(true);
+      expect(acquired?.length).toBeGreaterThanOrEqual(1);
+      const claimed = acquired?.find((r: any) => r.job_id === queuedRunBId);
+      expect(claimed).toBeDefined();
+      expect(claimed?.worker_id).toBe(legitWorkerId);
+      expect(claimed?.target_url).toBe('https://secret-worker-b.internal/app');
+
+      const { data: hbRenewed, error: hbSvcErr } = await adminClient.rpc('heartbeat_execution_job', {
+        p_job_id: queuedRunBId,
+        p_job_type: 'TEST_RUN',
+        p_worker_id: legitWorkerId,
+        p_lease_seconds: 180,
+      });
+      expect(hbSvcErr).toBeNull();
+      expect(hbRenewed).toBe(true);
+
+      const { data: recoveredCnt, error: recSvcErr } = await adminClient.rpc('fail_exhausted_stale_jobs');
+      expect(recSvcErr).toBeNull();
+      expect(typeof recoveredCnt).toBe('number');
+      expect(recoveredCnt).toBeGreaterThanOrEqual(1);
+
+      const { data: failedRow } = await adminClient
+        .from('test_runs')
+        .select('status, error_code')
+        .eq('id', exhaustedRunBId)
+        .single();
+      expect(failedRow?.status).toBe('failed');
+      expect(failedRow?.error_code).toBe('MAX_ATTEMPTS_EXCEEDED');
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 40: P85-FIND-02 — deployment_events Hardening & return=minimal Probes
+    // --------------------------------------------------------------------------
+    it('40. Deployment events block anon and cross-tenant minimal-return INSERT bypasses while preserving org, personal, and service-role flows', async () => {
+      const { url, anonKey, tenantA } = preflight.config!;
+
+      async function insertDeploymentEventMinimal(bearer: string, row: Record<string, unknown>) {
+        const res = await fetch(`${url}/rest/v1/deployment_events`, {
+          method: 'POST',
+          headers: {
+            apikey: anonKey,
+            Authorization: `Bearer ${bearer}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          },
+          body: JSON.stringify(row),
+        });
+        const text = await res.text();
+        let body: any = null;
+        try {
+          body = text ? JSON.parse(text) : null;
+        } catch {
+          body = text;
+        }
+        return { ok: res.ok, status: res.status, body };
+      }
+
+      // 1. Negative controls (Prefer: return=minimal so SELECT policy cannot obscure INSERT failure)
+      const anonNullOrgB = crypto.randomUUID();
+      const tenantANullOrgB = crypto.randomUUID();
+      const tenantAOrgBProjA = crypto.randomUUID();
+      const tenantAOrgAProjB = crypto.randomUUID();
+      const tenantANullProjOrgA = crypto.randomUUID();
+      const tenantAForeignDep = crypto.randomUUID();
+      const tenantAForeignGate = crypto.randomUUID();
+      for (const id of [
+        anonNullOrgB,
+        tenantANullOrgB,
+        tenantAOrgBProjA,
+        tenantAOrgAProjB,
+        tenantANullProjOrgA,
+        tenantAForeignDep,
+        tenantAForeignGate,
+      ]) {
+        fixtureRegistry.recordDeploymentEvent(id);
+      }
+
+      const badAttempts = [
+        await insertDeploymentEventMinimal(anonKey, {
+          id: anonNullOrgB,
+          project_id: testProjectBId,
+          organization_id: null,
+          provider: 'VERCEL',
+          deployment_status: 'READY',
+        }),
+        await insertDeploymentEventMinimal(tenantA.jwt, {
+          id: tenantANullOrgB,
+          project_id: testProjectBId,
+          organization_id: null,
+          provider: 'VERCEL',
+          deployment_status: 'READY',
+        }),
+        await insertDeploymentEventMinimal(tenantA.jwt, {
+          id: tenantAOrgBProjA,
+          project_id: testProjectAId,
+          organization_id: testOrgBId,
+          provider: 'VERCEL',
+          deployment_status: 'READY',
+        }),
+        await insertDeploymentEventMinimal(tenantA.jwt, {
+          id: tenantAOrgAProjB,
+          project_id: testProjectBId,
+          organization_id: testOrgAId,
+          provider: 'VERCEL',
+          deployment_status: 'READY',
+        }),
+        await insertDeploymentEventMinimal(tenantA.jwt, {
+          id: tenantANullProjOrgA,
+          project_id: null,
+          organization_id: testOrgAId,
+          provider: 'VERCEL',
+          deployment_status: 'READY',
+        }),
+        await insertDeploymentEventMinimal(tenantA.jwt, {
+          id: tenantAForeignDep,
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          deployment_id: t4DepBId,
+          provider: 'VERCEL',
+          deployment_status: 'READY',
+        }),
+        await insertDeploymentEventMinimal(tenantA.jwt, {
+          id: tenantAForeignGate,
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          gate_decision_id: t4GateDecBId,
+          provider: 'VERCEL',
+          deployment_status: 'READY',
+        }),
+      ];
+
+      for (const res of badAttempts) {
+        expect(res.ok).toBe(false);
+        expect([401, 403]).toContain(res.status);
+        expect(res.body?.code).toBe('42501');
+      }
+
+      const { data: persistedBad } = await adminClient
+        .from('deployment_events')
+        .select('id')
+        .in('id', [
+          anonNullOrgB,
+          tenantANullOrgB,
+          tenantAOrgBProjA,
+          tenantAOrgAProjB,
+          tenantANullProjOrgA,
+          tenantAForeignDep,
+          tenantAForeignGate,
+        ]);
+      expect(persistedBad).toHaveLength(0);
+
+      // 2. Positive controls: Tenant A, Personal User C, Tenant B, and service_role unmatched webhook
+      const validEvAId = crypto.randomUUID();
+      const validEvBId = crypto.randomUUID();
+      const validEvCId = crypto.randomUUID();
+      const validSvcUnmatchedId = crypto.randomUUID();
+      fixtureRegistry.recordDeploymentEvent(validEvAId);
+      fixtureRegistry.recordDeploymentEvent(validEvBId);
+      fixtureRegistry.recordDeploymentEvent(validEvCId);
+      fixtureRegistry.recordDeploymentEvent(validSvcUnmatchedId);
+
+      const { data: insA, error: errA } = await tenantAClient
+        .from('deployment_events')
+        .insert({
+          id: validEvAId,
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          deployment_id: t4DepAId,
+          environment_id: testEnvironmentAId,
+          release_id: t4RelAId,
+          campaign_id: t4CampAId,
+          gate_decision_id: t4GateDecAId,
+          provider: 'VERCEL',
+          deployment_status: 'READY',
+        })
+        .select('id');
+      expect(errA).toBeNull();
+      expect(insA).toHaveLength(1);
+
+      const { data: insC, error: errC } = await personalUserCClient
+        .from('deployment_events')
+        .insert({
+          id: validEvCId,
+          project_id: testPersonalProjectCId,
+          organization_id: null,
+          deployment_id: t4DepCId,
+          provider: 'GITHUB',
+          deployment_status: 'READY',
+        })
+        .select('id');
+      expect(errC).toBeNull();
+      expect(insC).toHaveLength(1);
+
+      const { error: errB } = await adminClient.from('deployment_events').insert({
+        id: validEvBId,
+        project_id: testProjectBId,
+        organization_id: testOrgBId,
+        provider: 'VERCEL',
+        deployment_status: 'READY',
+      });
+      expect(errB).toBeNull();
+
+      const { error: errSvcNull } = await adminClient.from('deployment_events').insert({
+        id: validSvcUnmatchedId,
+        project_id: null,
+        organization_id: null,
+        provider: 'GITHUB',
+        deployment_status: 'RECEIVED',
+      });
+      expect(errSvcNull).toBeNull();
+
+      // Tenant B reads only its own valid event
+      const { data: bReads } = await tenantBClient
+        .from('deployment_events')
+        .select('id')
+        .in('id', [validEvAId, validEvBId, validEvCId, validSvcUnmatchedId]);
+      expect(bReads?.map((r) => r.id)).toEqual([validEvBId]);
+
+      if (personalUserDClient) {
+        const { data: dReads } = await personalUserDClient.from('deployment_events').select('id').eq('id', validEvCId);
+        expect(dReads).toHaveLength(0);
+      }
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 41: P85-FIND-03 — deployment_snapshots Alignment & SELECT Protection
+    // --------------------------------------------------------------------------
+    it('41. Deployment snapshots prevent organization_id spoofing on INSERT/UPDATE and eliminate cross-tenant SELECT leaks', async () => {
+      const snapAId = crypto.randomUUID();
+      const snapBadInsId = crypto.randomUUID();
+      const snapBadFkId = crypto.randomUUID();
+      const snapCId = crypto.randomUUID();
+      const snapSeededMismatchId = crypto.randomUUID();
+      for (const id of [snapAId, snapBadInsId, snapBadFkId, snapCId, snapSeededMismatchId]) {
+        fixtureRegistry.recordDeploymentSnapshot(id);
+      }
+
+      // 1. Valid org and personal INSERT + UPDATE + SELECT
+      const { data: insA, error: errA } = await tenantAClient
+        .from('deployment_snapshots')
+        .insert({
+          id: snapAId,
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          deployment_id: t4DepAId,
+          environment_id: testEnvironmentAId,
+          release_id: t4RelAId,
+          deployment_status: 'READY',
+        })
+        .select('id');
+      expect(errA).toBeNull();
+      expect(insA).toHaveLength(1);
+
+      const { data: upA, error: upAErr } = await tenantAClient
+        .from('deployment_snapshots')
+        .update({ commit_sha: 'updated_sha_a' })
+        .eq('id', snapAId)
+        .select('commit_sha');
+      expect(upAErr).toBeNull();
+      expect(upA?.[0]?.commit_sha).toBe('updated_sha_a');
+
+      const { data: insC, error: errC } = await personalUserCClient
+        .from('deployment_snapshots')
+        .insert({
+          id: snapCId,
+          project_id: testPersonalProjectCId,
+          organization_id: null,
+          deployment_id: t4DepCId,
+          deployment_status: 'READY',
+        })
+        .select('id');
+      expect(errC).toBeNull();
+      expect(insC).toHaveLength(1);
+
+      // 2. Hostile INSERT/UPDATE spoofing organization_id or foreign deployment_id rejected
+      const { error: badInsErr } = await tenantAClient.from('deployment_snapshots').insert({
+        id: snapBadInsId,
+        project_id: testProjectAId,
+        organization_id: testOrgBId,
+        deployment_status: 'READY',
+      });
+      expect(badInsErr?.code).toBe('42501');
+
+      const { error: badFkErr } = await tenantAClient.from('deployment_snapshots').insert({
+        id: snapBadFkId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        deployment_id: t4DepBId,
+        deployment_status: 'READY',
+      });
+      expect(badFkErr?.code).toBe('42501');
+
+      const { data: upSpoof, error: upSpoofErr } = await tenantAClient
+        .from('deployment_snapshots')
+        .update({ organization_id: testOrgBId })
+        .eq('id', snapAId)
+        .select('id');
+      expect(upSpoofErr?.code).toBe('42501');
+      expect(upSpoof).toBeNull();
+
+      const { data: intactSnapA } = await adminClient
+        .from('deployment_snapshots')
+        .select('organization_id')
+        .eq('id', snapAId)
+        .single();
+      expect(intactSnapA?.organization_id).toBe(testOrgAId);
+
+      // 3. Even if mismatched row (projA, orgB) exists, Tenant B SELECT returns 0 rows
+      await adminClient.from('deployment_snapshots').insert({
+        id: snapSeededMismatchId,
+        project_id: testProjectAId,
+        organization_id: testOrgBId,
+        deployment_status: 'READY',
+      });
+      const { data: bReads } = await tenantBClient
+        .from('deployment_snapshots')
+        .select('id')
+        .in('id', [snapAId, snapSeededMismatchId, snapCId]);
+      expect(bReads).toHaveLength(0);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 42: P85-FIND-04 — Cross-Tenant Project & Foreign FK Injection Fixed
+    // --------------------------------------------------------------------------
+    it('42. Remediation analyses, autonomous decisions/events, source snapshots, and notification subscriptions reject cross-tenant project & FK injection', async () => {
+      // 1. issue_remediation_analyses
+      const iraAId = crypto.randomUUID();
+      const iraCId = crypto.randomUUID();
+      const iraBadProjId = crypto.randomUUID();
+      const iraBadIssId = crypto.randomUUID();
+      for (const id of [iraAId, iraCId, iraBadProjId, iraBadIssId]) {
+        fixtureRegistry.recordIssueRemediationAnalysis(id);
+      }
+
+      const { error: iraAErr } = await tenantAClient.from('issue_remediation_analyses').insert({
+        id: iraAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        issue_id: testIssueAId,
+        fingerprint: 'fp-ira-valid-a',
+        status: 'ANALYZING',
+        confidence: 'MEDIUM',
+      });
+      expect(iraAErr).toBeNull();
+
+      const { error: iraCErr } = await personalUserCClient.from('issue_remediation_analyses').insert({
+        id: iraCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        issue_id: t4PersIssCId,
+        fingerprint: 'fp-ira-valid-c',
+        status: 'ANALYZING',
+        confidence: 'MEDIUM',
+      });
+      expect(iraCErr).toBeNull();
+
+      const { error: iraBadProjErr } = await tenantAClient.from('issue_remediation_analyses').insert({
+        id: iraBadProjId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        issue_id: testIssueBId,
+        fingerprint: 'fp-ira-bad-p',
+        status: 'ANALYZING',
+        confidence: 'MEDIUM',
+      });
+      expect(iraBadProjErr?.code).toBe('42501');
+
+      const { error: iraBadIssErr } = await tenantAClient.from('issue_remediation_analyses').insert({
+        id: iraBadIssId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        issue_id: testIssueBId,
+        fingerprint: 'fp-ira-bad-i',
+        status: 'ANALYZING',
+        confidence: 'MEDIUM',
+      });
+      expect(iraBadIssErr?.code).toBe('42501');
+
+      const { error: iraUpSpoofErr } = await tenantAClient
+        .from('issue_remediation_analyses')
+        .update({ issue_id: testIssueBId })
+        .eq('id', iraAId);
+      expect(iraUpSpoofErr?.code).toBe('42501');
+
+      // 2. autonomous_decisions
+      const adecAId = crypto.randomUUID();
+      const adecCId = crypto.randomUUID();
+      const adecBadProjId = crypto.randomUUID();
+      const adecBadCampId = crypto.randomUUID();
+      for (const id of [adecAId, adecCId, adecBadProjId, adecBadCampId]) {
+        fixtureRegistry.recordAutonomousDecision(id);
+      }
+
+      const { error: adecAErr } = await tenantAClient.from('autonomous_decisions').insert({
+        id: adecAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        campaign_id: t4CampAId,
+        entity_type: 'issue',
+        entity_id: testIssueAId,
+        decision_type: 'TARGET_SELECTION',
+        actor_type: 'HUMAN',
+        actor_id: userAId,
+        decision: 'SELECT',
+        reason: 'valid',
+        confidence: 'HIGH',
+        source: 'HUMAN',
+      });
+      expect(adecAErr).toBeNull();
+
+      const { error: adecCErr } = await personalUserCClient.from('autonomous_decisions').insert({
+        id: adecCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        campaign_id: t4CampCId,
+        entity_type: 'issue',
+        entity_id: t4PersIssCId,
+        decision_type: 'TARGET_SELECTION',
+        actor_type: 'HUMAN',
+        actor_id: userCId,
+        decision: 'SELECT',
+        reason: 'valid c',
+        confidence: 'HIGH',
+        source: 'HUMAN',
+      });
+      expect(adecCErr).toBeNull();
+
+      const { error: adecBadProjErr } = await tenantAClient.from('autonomous_decisions').insert({
+        id: adecBadProjId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        entity_type: 'issue',
+        entity_id: testIssueBId,
+        decision_type: 'TARGET_SELECTION',
+        actor_type: 'HUMAN',
+        actor_id: userAId,
+        decision: 'SELECT',
+        reason: 'bad proj',
+        confidence: 'HIGH',
+        source: 'HUMAN',
+      });
+      expect(adecBadProjErr?.code).toBe('42501');
+
+      const { error: adecBadCampErr } = await tenantAClient.from('autonomous_decisions').insert({
+        id: adecBadCampId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        campaign_id: t4CampBId,
+        entity_type: 'issue',
+        entity_id: testIssueAId,
+        decision_type: 'TARGET_SELECTION',
+        actor_type: 'HUMAN',
+        actor_id: userAId,
+        decision: 'SELECT',
+        reason: 'bad camp',
+        confidence: 'HIGH',
+        source: 'HUMAN',
+      });
+      expect(adecBadCampErr?.code).toBe('42501');
+
+      // 3. autonomous_events
+      const aevAId = crypto.randomUUID();
+      const aevBadProjId = crypto.randomUUID();
+      const aevBadFixId = crypto.randomUUID();
+      for (const id of [aevAId, aevBadProjId, aevBadFixId]) {
+        fixtureRegistry.recordAutonomousEvent(id);
+      }
+
+      const { error: aevAErr } = await tenantAClient.from('autonomous_events').insert({
+        id: aevAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        remediation_id: t4FixAId,
+        actor_type: 'HUMAN',
+        actor_id: userAId,
+        event_type: 'PROBE',
+        stage: 'PLAN',
+        status: 'OK',
+        summary: 'valid',
+        source: 'HUMAN',
+        fact_category: 'OBSERVED_FACT',
+      });
+      expect(aevAErr).toBeNull();
+
+      const { error: aevBadProjErr } = await tenantAClient.from('autonomous_events').insert({
+        id: aevBadProjId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        actor_type: 'HUMAN',
+        actor_id: userAId,
+        event_type: 'PROBE',
+        stage: 'PLAN',
+        status: 'OK',
+        summary: 'bad proj',
+        source: 'HUMAN',
+        fact_category: 'OBSERVED_FACT',
+      });
+      expect(aevBadProjErr?.code).toBe('42501');
+
+      const { error: aevBadFixErr } = await tenantAClient.from('autonomous_events').insert({
+        id: aevBadFixId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        remediation_id: t4FixBId,
+        actor_type: 'HUMAN',
+        actor_id: userAId,
+        event_type: 'PROBE',
+        stage: 'PLAN',
+        status: 'OK',
+        summary: 'bad rem',
+        source: 'HUMAN',
+        fact_category: 'OBSERVED_FACT',
+      });
+      expect(aevBadFixErr?.code).toBe('42501');
+
+      // 4. source_snapshots
+      const ssnapAId = crypto.randomUUID();
+      const ssnapCId = crypto.randomUUID();
+      const ssnapBadProjId = crypto.randomUUID();
+      const ssnapBadSrcId = crypto.randomUUID();
+      for (const id of [ssnapAId, ssnapCId, ssnapBadProjId, ssnapBadSrcId]) {
+        fixtureRegistry.recordSourceSnapshot(id);
+      }
+
+      const { error: ssnapAErr } = await tenantAClient.from('source_snapshots').insert({
+        id: ssnapAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        project_source_id: t4SrcAId,
+        fingerprint: 'fp-ssnap-a',
+        status: 'AVAILABLE',
+      });
+      expect(ssnapAErr).toBeNull();
+
+      const { error: ssnapCErr } = await personalUserCClient.from('source_snapshots').insert({
+        id: ssnapCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        project_source_id: t4SrcCId,
+        fingerprint: 'fp-ssnap-c',
+        status: 'AVAILABLE',
+      });
+      expect(ssnapCErr).toBeNull();
+
+      const { error: ssnapBadProjErr } = await tenantAClient.from('source_snapshots').insert({
+        id: ssnapBadProjId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        project_source_id: t4SrcBId,
+        fingerprint: 'fp-ssnap-bad-p',
+        status: 'AVAILABLE',
+      });
+      expect(ssnapBadProjErr?.code).toBe('42501');
+
+      const { error: ssnapBadSrcErr } = await tenantAClient.from('source_snapshots').insert({
+        id: ssnapBadSrcId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        project_source_id: t4SrcBId,
+        fingerprint: 'fp-ssnap-bad-s',
+        status: 'AVAILABLE',
+      });
+      expect(ssnapBadSrcErr?.code).toBe('42501');
+
+      // 5. notification_subscriptions (all 4 valid modes + cross-tenant/FK rejections + UPDATE check)
+      const subOrgProjAId = crypto.randomUUID();
+      const subOrgOnlyAId = crypto.randomUUID();
+      const subUserOnlyAId = crypto.randomUUID();
+      const subPersProjCId = crypto.randomUUID();
+      const subUserOnlyCId = crypto.randomUUID();
+      const subBadOrgBProjBId = crypto.randomUUID();
+      const subBadOrgAProjBId = crypto.randomUUID();
+      const subBadNullOrgProjBId = crypto.randomUUID();
+      const subBadOrgBOnlyId = crypto.randomUUID();
+      for (const id of [
+        subOrgProjAId,
+        subOrgOnlyAId,
+        subUserOnlyAId,
+        subPersProjCId,
+        subUserOnlyCId,
+        subBadOrgBProjBId,
+        subBadOrgAProjBId,
+        subBadNullOrgProjBId,
+        subBadOrgBOnlyId,
+      ]) {
+        fixtureRegistry.recordNotificationSubscription(id);
+      }
+
+      expect((await tenantAClient.from('notification_subscriptions').insert({
+        id: subOrgProjAId,
+        clerk_user_id: userAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        target_type: 'PROJECT',
+        target_id: testProjectAId,
+      })).error).toBeNull();
+
+      expect((await tenantAClient.from('notification_subscriptions').insert({
+        id: subOrgOnlyAId,
+        clerk_user_id: userAId,
+        organization_id: testOrgAId,
+        project_id: null,
+        target_type: 'RELEASE',
+        target_id: t4RelAId,
+      })).error).toBeNull();
+
+      expect((await tenantAClient.from('notification_subscriptions').insert({
+        id: subUserOnlyAId,
+        clerk_user_id: userAId,
+        organization_id: null,
+        project_id: null,
+        target_type: 'ISSUE',
+        target_id: 'self-digest',
+      })).error).toBeNull();
+
+      expect((await personalUserCClient.from('notification_subscriptions').insert({
+        id: subPersProjCId,
+        clerk_user_id: userCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        target_type: 'PROJECT',
+        target_id: testPersonalProjectCId,
+      })).error).toBeNull();
+
+      expect((await personalUserCClient.from('notification_subscriptions').insert({
+        id: subUserOnlyCId,
+        clerk_user_id: userCId,
+        organization_id: null,
+        project_id: null,
+        target_type: 'ISSUE',
+        target_id: 'personal-digest',
+      })).error).toBeNull();
+
+      const badSubs = [
+        await tenantAClient.from('notification_subscriptions').insert({
+          id: subBadOrgBProjBId,
+          clerk_user_id: userAId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          target_type: 'PROJECT',
+          target_id: testProjectBId,
+        }),
+        await tenantAClient.from('notification_subscriptions').insert({
+          id: subBadOrgAProjBId,
+          clerk_user_id: userAId,
+          organization_id: testOrgAId,
+          project_id: testProjectBId,
+          target_type: 'PROJECT',
+          target_id: testProjectBId,
+        }),
+        await tenantAClient.from('notification_subscriptions').insert({
+          id: subBadNullOrgProjBId,
+          clerk_user_id: userAId,
+          organization_id: null,
+          project_id: testProjectBId,
+          target_type: 'PROJECT',
+          target_id: testProjectBId,
+        }),
+        await tenantAClient.from('notification_subscriptions').insert({
+          id: subBadOrgBOnlyId,
+          clerk_user_id: userAId,
+          organization_id: testOrgBId,
+          project_id: null,
+          target_type: 'RELEASE',
+          target_id: t4RelBId,
+        }),
+      ];
+      for (const r of badSubs) {
+        expect(r.error?.code).toBe('42501');
+      }
+
+      const { error: subUpHijackErr } = await tenantAClient
+        .from('notification_subscriptions')
+        .update({ organization_id: testOrgBId, project_id: testProjectBId })
+        .eq('id', subOrgProjAId);
+      expect(subUpHijackErr?.code).toBe('42501');
+
+      const { data: intactSub } = await adminClient
+        .from('notification_subscriptions')
+        .select('organization_id, project_id')
+        .eq('id', subOrgProjAId)
+        .single();
+      expect(intactSub?.organization_id).toBe(testOrgAId);
+      expect(intactSub?.project_id).toBe(testProjectAId);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 43: P85-FIND-05 — Metadata Spoofing Fixed on Signals & QA Feedback/Trigger
+    // --------------------------------------------------------------------------
+    it('43. Production signals, signal correlations, QA feedback memory, and QA trigger decisions reject spoofed organization_id and cross-tenant FKs', async () => {
+      const sigAId = crypto.randomUUID();
+      const sigBId = crypto.randomUUID();
+      const sigCId = crypto.randomUUID();
+      const sigBadOrgId = crypto.randomUUID();
+      const sigBadEnvId = crypto.randomUUID();
+      const sigPersBadOrgId = crypto.randomUUID();
+      for (const id of [sigAId, sigBId, sigCId, sigBadOrgId, sigBadEnvId, sigPersBadOrgId]) {
+        fixtureRegistry.recordProductionSignal(id);
+      }
+
+      expect((await tenantAClient.from('production_signals').insert({
+        id: sigAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        environment_id: testEnvironmentAId,
+        provider: 'SENTRY',
+        signal_type: 'ERROR',
+        severity: 'HIGH',
+        title: 'Valid Sig A',
+        fingerprint: `fp-sig-a-${crypto.randomUUID().slice(0, 6)}`,
+      })).error).toBeNull();
+
+      expect((await adminClient.from('production_signals').insert({
+        id: sigBId,
+        organization_id: testOrgBId,
+        project_id: testProjectBId,
+        environment_id: testEnvironmentBId,
+        provider: 'SENTRY',
+        signal_type: 'ERROR',
+        severity: 'HIGH',
+        title: 'Valid Sig B',
+        fingerprint: `fp-sig-b-${crypto.randomUUID().slice(0, 6)}`,
+      })).error).toBeNull();
+
+      expect((await personalUserCClient.from('production_signals').insert({
+        id: sigCId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        environment_id: testPersonalEnvironmentCId,
+        provider: 'SENTRY',
+        signal_type: 'ERROR',
+        severity: 'HIGH',
+        title: 'Valid Sig C',
+        fingerprint: `fp-sig-c-${crypto.randomUUID().slice(0, 6)}`,
+      })).error).toBeNull();
+
+      expect((await tenantAClient.from('production_signals').insert({
+        id: sigBadOrgId,
+        organization_id: testOrgBId,
+        project_id: testProjectAId,
+        provider: 'SENTRY',
+        signal_type: 'ERROR',
+        severity: 'CRITICAL',
+        title: 'Spoofed Org B',
+        fingerprint: 'fp-sig-bad-org',
+      })).error?.code).toBe('42501');
+
+      expect((await tenantAClient.from('production_signals').insert({
+        id: sigBadEnvId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        environment_id: testEnvironmentBId,
+        provider: 'SENTRY',
+        signal_type: 'ERROR',
+        severity: 'HIGH',
+        title: 'Foreign Env B',
+        fingerprint: 'fp-sig-bad-env',
+      })).error?.code).toBe('42501');
+
+      expect((await personalUserCClient.from('production_signals').insert({
+        id: sigPersBadOrgId,
+        organization_id: testOrgAId,
+        project_id: testPersonalProjectCId,
+        provider: 'SENTRY',
+        signal_type: 'ERROR',
+        severity: 'HIGH',
+        title: 'Personal Org Spoof',
+        fingerprint: 'fp-sig-bad-c',
+      })).error?.code).toBe('42501');
+
+      expect((await tenantAClient
+        .from('production_signals')
+        .update({ organization_id: testOrgBId })
+        .eq('id', sigAId)).error?.code).toBe('42501');
+
+      // signal_correlations
+      const corrAId = crypto.randomUUID();
+      const corrBadOrgId = crypto.randomUUID();
+      const corrBadSigId = crypto.randomUUID();
+      for (const id of [corrAId, corrBadOrgId, corrBadSigId]) {
+        fixtureRegistry.recordSignalCorrelation(id);
+      }
+
+      expect((await tenantAClient.from('signal_correlations').insert({
+        id: corrAId,
+        signal_id: sigAId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        correlation_state: 'EXACT_MATCH',
+      })).error).toBeNull();
+
+      expect((await tenantAClient.from('signal_correlations').insert({
+        id: corrBadOrgId,
+        signal_id: sigAId,
+        project_id: testProjectAId,
+        organization_id: testOrgBId,
+        correlation_state: 'EXACT_MATCH',
+      })).error?.code).toBe('42501');
+
+      expect((await tenantAClient.from('signal_correlations').insert({
+        id: corrBadSigId,
+        signal_id: sigBId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        correlation_state: 'EXACT_MATCH',
+      })).error?.code).toBe('42501');
+
+      // qa_feedback_memory
+      const qfmAId = crypto.randomUUID();
+      const qfmCId = crypto.randomUUID();
+      const qfmBadOrgId = crypto.randomUUID();
+      const qfmBadSigId = crypto.randomUUID();
+      for (const id of [qfmAId, qfmCId, qfmBadOrgId, qfmBadSigId]) {
+        fixtureRegistry.recordQaFeedbackMemory(id);
+      }
+
+      expect((await tenantAClient.from('qa_feedback_memory').insert({
+        id: qfmAId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        signal_id: sigAId,
+        entity_type: 'workflow',
+        entity_id: 'wf-a',
+        relationship_type: 'failed_on',
+      })).error).toBeNull();
+
+      expect((await personalUserCClient.from('qa_feedback_memory').insert({
+        id: qfmCId,
+        project_id: testPersonalProjectCId,
+        organization_id: null,
+        signal_id: sigCId,
+        entity_type: 'workflow',
+        entity_id: 'wf-c',
+        relationship_type: 'failed_on',
+      })).error).toBeNull();
+
+      expect((await tenantAClient.from('qa_feedback_memory').insert({
+        id: qfmBadOrgId,
+        project_id: testProjectAId,
+        organization_id: testOrgBId,
+        entity_type: 'workflow',
+        entity_id: 'wf-spoof',
+        relationship_type: 'failed_on',
+      })).error?.code).toBe('42501');
+
+      expect((await tenantAClient.from('qa_feedback_memory').insert({
+        id: qfmBadSigId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        signal_id: sigBId,
+        entity_type: 'workflow',
+        entity_id: 'wf-bad-sig',
+        relationship_type: 'failed_on',
+      })).error?.code).toBe('42501');
+
+      // qa_trigger_decisions
+      const qtdAId = crypto.randomUUID();
+      const qtdBadOrgId = crypto.randomUUID();
+      const qtdBadDepId = crypto.randomUUID();
+      for (const id of [qtdAId, qtdBadOrgId, qtdBadDepId]) {
+        fixtureRegistry.recordQaTriggerDecision(id);
+      }
+
+      expect((await tenantAClient.from('qa_trigger_decisions').insert({
+        id: qtdAId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        deployment_id: t4DepAId,
+        environment_id: testEnvironmentAId,
+        campaign_id: t4CampAId,
+        decision: 'RUN_FULL',
+        campaign_type: 'regression',
+      })).error).toBeNull();
+
+      expect((await tenantAClient.from('qa_trigger_decisions').insert({
+        id: qtdBadOrgId,
+        project_id: testProjectAId,
+        organization_id: testOrgBId,
+        decision: 'RUN_FULL',
+        campaign_type: 'regression',
+      })).error?.code).toBe('42501');
+
+      expect((await tenantAClient.from('qa_trigger_decisions').insert({
+        id: qtdBadDepId,
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        deployment_id: t4DepBId,
+        decision: 'RUN_FULL',
+        campaign_type: 'regression',
+      })).error?.code).toBe('42501');
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 44: P85-FIND-06 — test_evidence Alignment & SELECT Hygiene
+    // --------------------------------------------------------------------------
+    it('44. Test evidence enforces aligned test_run_id ownership and SELECT hygiene blocks mismatched/orphan personal projections', async () => {
+      // 1. test_evidence
+      const evAId = crypto.randomUUID();
+      const evCId = crypto.randomUUID();
+      const evCrossRunId = crypto.randomUUID();
+      for (const id of [evAId, evCId, evCrossRunId]) {
+        fixtureRegistry.recordTestEvidence(id);
+      }
+
+      const { error: evAErr } = await tenantAClient.from('test_evidence').insert({
+        id: evAId,
+        project_id: testProjectAId,
+        test_run_id: testRunAId,
+        type: 'screenshot',
+        title: 'Valid Evidence A',
+      });
+      expect(evAErr).toBeNull();
+
+      const { error: evCErr } = await personalUserCClient.from('test_evidence').insert({
+        id: evCId,
+        project_id: testPersonalProjectCId,
+        test_run_id: t4PersRunCId,
+        type: 'screenshot',
+        title: 'Valid Evidence C',
+      });
+      expect(evCErr).toBeNull();
+
+      // Cross-tenant test_run_id under Tenant A's own project must fail with 42501
+      const { error: evBadRunErr } = await tenantAClient.from('test_evidence').insert({
+        id: evCrossRunId,
+        project_id: testProjectAId,
+        test_run_id: testRunBId,
+        type: 'screenshot',
+        title: 'Cross-Tenant Run Spoof',
+      });
+      expect(evBadRunErr?.code).toBe('42501');
+
+      const { data: bReadsEv } = await tenantBClient.from('test_evidence').select('id').in('id', [evAId, evCId]);
+      expect(bReadsEv).toHaveLength(0);
+
+      if (personalUserDClient) {
+        const { data: dReadsEv } = await personalUserDClient.from('test_evidence').select('id').eq('id', evCId);
+        expect(dReadsEv).toHaveLength(0);
+      }
+
+      // Tenant A can delete its own valid evidence
+      const { data: delEvA, error: delEvAErr } = await tenantAClient
+        .from('test_evidence')
+        .delete()
+        .eq('id', evAId)
+        .select('id');
+      expect(delEvAErr).toBeNull();
+      expect(delEvA).toHaveLength(1);
+
+      // 2. SELECT Hygiene Verification: mismatched (projA, orgB) and orphan (null, projA) rows stay hidden
+      const badIncId = crypto.randomUUID();
+      const orphanIncId = crypto.randomUUID();
+      const badIncEvId = crypto.randomUUID();
+      const goodIncEvId = crypto.randomUUID();
+      const badAiId = crypto.randomUUID();
+      const orphanAiId = crypto.randomUUID();
+      const goodAiId = crypto.randomUUID();
+      const goodPersAiId = crypto.randomUUID();
+      const badTaskId = crypto.randomUUID();
+      const goodTaskId = crypto.randomUUID();
+      const nullProjWebhookAId = crypto.randomUUID();
+      const badWebhookId = crypto.randomUUID();
+
+      fixtureRegistry.recordIncident(badIncId);
+      fixtureRegistry.recordIncident(orphanIncId);
+      fixtureRegistry.recordNotificationIncidentEvent(badIncEvId);
+      fixtureRegistry.recordNotificationIncidentEvent(goodIncEvId);
+      fixtureRegistry.recordAiInsight(badAiId);
+      fixtureRegistry.recordAiInsight(orphanAiId);
+      fixtureRegistry.recordAiInsight(goodAiId);
+      fixtureRegistry.recordAiInsight(goodPersAiId);
+      fixtureRegistry.recordQaCampaignTask(badTaskId);
+      fixtureRegistry.recordQaCampaignTask(goodTaskId);
+      fixtureRegistry.recordCicdWebhookEvent(nullProjWebhookAId);
+      fixtureRegistry.recordCicdWebhookEvent(badWebhookId);
+
+      const { error: badIncInsErr } = await adminClient.from('notification_incidents').insert([
+        { id: badIncId, organization_id: testOrgBId, project_id: testProjectAId, status: 'OPEN', severity: 'HIGH', title: 'Bad Inc', summary: 'Bad', fingerprint: 'fp-bi', primary_entity_type: 'project', primary_entity_id: testProjectAId },
+        { id: orphanIncId, organization_id: null, project_id: testProjectAId, status: 'OPEN', severity: 'HIGH', title: 'Orphan Inc', summary: 'Orph', fingerprint: 'fp-oi', primary_entity_type: 'project', primary_entity_id: testProjectAId },
+      ]);
+      expect(badIncInsErr).toBeNull();
+
+      const nowIso = new Date().toISOString();
+      const { error: badIncEvInsErr } = await adminClient.from('notification_incident_events').insert([
+        { id: badIncEvId, incident_id: badIncId, event_id: 'ev-bad', event_type: 'INCIDENT_OPENED', occurred_at: nowIso, summary: 'Bad Ev' },
+        { id: goodIncEvId, incident_id: testIncidentAId, event_id: 'ev-good', event_type: 'INCIDENT_OPENED', occurred_at: nowIso, summary: 'Good Ev' },
+      ]);
+      expect(badIncEvInsErr).toBeNull();
+
+      const { error: badAiInsErr } = await adminClient.from('ai_insights').insert([
+        { id: badAiId, organization_id: testOrgBId, project_id: testProjectAId, test_run_id: testRunAId, title: 'Bad AI', severity: 'high', category: 'security' },
+        { id: orphanAiId, organization_id: null, project_id: testProjectAId, test_run_id: testRunAId, title: 'Orphan AI', severity: 'high', category: 'security' },
+        { id: goodAiId, organization_id: testOrgAId, project_id: testProjectAId, test_run_id: testRunAId, title: 'Good AI', severity: 'high', category: 'security' },
+        { id: goodPersAiId, organization_id: null, project_id: testPersonalProjectCId, test_run_id: t4PersRunCId, title: 'Good Pers AI', severity: 'low', category: 'ux' },
+      ]);
+      expect(badAiInsErr).toBeNull();
+
+      const { error: badTaskInsErr } = await adminClient.from('qa_campaign_tasks').insert([
+        { id: badTaskId, campaign_id: t4CampAId, project_id: testProjectAId, organization_id: testOrgBId, task_type: 'DISCOVER', target_type: 'page', target_identifier: '/a', status: 'QUEUED', reason: 'bad' },
+        { id: goodTaskId, campaign_id: t4CampAId, project_id: testProjectAId, organization_id: testOrgAId, task_type: 'DISCOVER', target_type: 'page', target_identifier: '/a', status: 'QUEUED', reason: 'good' },
+      ]);
+      expect(badTaskInsErr).toBeNull();
+
+      const { error: badWhInsErr } = await adminClient.from('cicd_webhook_events').insert([
+        { id: nullProjWebhookAId, delivery_id: `del-null-${crypto.randomUUID().slice(0, 6)}`, event_type: 'push', repository: 'org/a', organization_id: testOrgAId, project_id: null, status: 'RECEIVED' },
+        { id: badWebhookId, delivery_id: `del-bad-${crypto.randomUUID().slice(0, 6)}`, event_type: 'push', repository: 'org/a', organization_id: testOrgBId, project_id: testProjectAId, status: 'RECEIVED' },
+      ]);
+      expect(badWhInsErr).toBeNull();
+
+      expect((await tenantBClient.from('notification_incidents').select('id').in('id', [badIncId, orphanIncId])).data).toHaveLength(0);
+      expect((await tenantAClient.from('notification_incidents').select('id').eq('id', orphanIncId)).data).toHaveLength(0);
+      expect((await tenantBClient.from('notification_incident_events').select('id').in('id', [badIncEvId, goodIncEvId])).data).toHaveLength(0);
+      expect((await tenantAClient.from('notification_incident_events').select('id').in('id', [badIncEvId, goodIncEvId])).data?.map((r) => r.id)).toEqual([goodIncEvId]);
+      expect((await tenantBClient.from('ai_insights').select('id').in('id', [badAiId, orphanAiId, goodAiId])).data).toHaveLength(0);
+      expect((await tenantAClient.from('ai_insights').select('id').in('id', [badAiId, orphanAiId, goodAiId, goodPersAiId])).data?.map((r) => r.id)).toEqual([goodAiId]);
+      expect((await personalUserCClient.from('ai_insights').select('id').in('id', [orphanAiId, goodPersAiId])).data?.map((r) => r.id)).toEqual([goodPersAiId]);
+      expect((await tenantBClient.from('qa_campaign_tasks').select('id').in('id', [badTaskId, goodTaskId])).data).toHaveLength(0);
+      expect((await tenantAClient.from('qa_campaign_tasks').select('id').in('id', [badTaskId, goodTaskId])).data?.map((r) => r.id)).toEqual([goodTaskId]);
+      expect((await tenantAClient.from('cicd_webhook_events').select('id').in('id', [nullProjWebhookAId, badWebhookId])).data?.map((r) => r.id)).toEqual([nullProjWebhookAId]);
+      expect((await tenantBClient.from('cicd_webhook_events').select('id').in('id', [nullProjWebhookAId, badWebhookId])).data).toHaveLength(0);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 45: P85-FIND-07/08/09 — Catalog Least Privilege, ACLs & Suspended Denial
+    // --------------------------------------------------------------------------
+    it('45. Newly hardened tables enforce anon write denial, backend/append-only authenticated ACL denial, suspended denial, and clean catalog invariants', async () => {
+      // 1. Anon writes fail cleanly (42501) across newly audited tables, while SELECT returns []
+      const { error: anonSnapErr } = await unauthenticatedClient.from('deployment_snapshots').insert({
+        id: crypto.randomUUID(),
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        deployment_status: 'READY',
+      });
+      expect(anonSnapErr?.code).toBe('42501');
+
+      const { error: anonSigErr } = await unauthenticatedClient.from('production_signals').insert({
+        id: crypto.randomUUID(),
+        project_id: testProjectAId,
+        organization_id: testOrgAId,
+        provider: 'SENTRY',
+        signal_type: 'ERROR',
+        severity: 'HIGH',
+        title: 'Anon Sig',
+        fingerprint: 'fp-anon-sig',
+      });
+      expect(anonSigErr?.code).toBe('42501');
+
+      const { error: anonEvidErr } = await unauthenticatedClient.from('test_evidence').insert({
+        id: crypto.randomUUID(),
+        project_id: testProjectAId,
+        test_run_id: testRunAId,
+        type: 'screenshot',
+        title: 'Anon Evid',
+      });
+      expect(anonEvidErr?.code).toBe('42501');
+
+      for (const tbl of ['deployment_events', 'deployment_snapshots', 'production_signals', 'test_evidence', 'ai_insights']) {
+        const { data, error } = await unauthenticatedClient.from(tbl).select('id').limit(5);
+        expect(error).toBeNull();
+        expect(data).toHaveLength(0);
+      }
+
+      // 2. Authenticated writes denied at SQL GRANT level (42501) on backend-written and append-only tables
+      const { error: authAiInsErr } = await tenantAClient.from('ai_insights').insert({
+        id: crypto.randomUUID(),
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        test_run_id: testRunAId,
+        title: 'Forged AI',
+        severity: 'high',
+        category: 'security',
+      });
+      expect(authAiInsErr?.code).toBe('42501');
+
+      const { error: authDepEvUpErr } = await tenantAClient
+        .from('deployment_events')
+        .update({ deployment_status: 'FAILED' })
+        .eq('project_id', testProjectAId);
+      expect(authDepEvUpErr?.code).toBe('42501');
+
+      // 3. Suspended Org A member denied on newly hardened tables & local catalog audit invariants hold
+      if (preflight.config?.isLocal) {
+        const suspUserId = `user_local_suspended_86_${crypto.randomUUID().slice(0, 8)}`;
+        fixtureRegistry.recordMembership(testOrgAId, suspUserId);
+        await adminClient.from('organization_memberships').insert({
+          organization_id: testOrgAId,
+          clerk_user_id: suspUserId,
+          role: 'admin',
+          status: 'suspended',
+        });
+
+        const localSecret =
+          process.env.LOCAL_SUPABASE_JWT_SECRET?.trim() ||
+          process.env.SUPABASE_JWT_SECRET?.trim() ||
+          DEFAULT_LOCAL_JWT_SECRET;
+        const now = Math.floor(Date.now() / 1000);
+        const suspClient = createClient(preflight.config.url, preflight.config.anonKey, {
+          auth: { persistSession: false },
+          global: {
+            headers: {
+              Authorization: `Bearer ${signHs256Jwt(
+                {
+                  sub: suspUserId,
+                  org_id: preflight.config.tenantA.orgId,
+                  role: 'authenticated',
+                  aud: 'authenticated',
+                  exp: now + 3600,
+                  iat: now,
+                },
+                localSecret
+              )}`,
+            },
+          },
+        });
+
+        expect((await suspClient.from('deployment_events').select('id').eq('project_id', testProjectAId)).data).toHaveLength(0);
+        expect((await suspClient.from('deployment_snapshots').select('id').eq('project_id', testProjectAId)).data).toHaveLength(0);
+        expect((await suspClient.from('production_signals').select('id').eq('project_id', testProjectAId)).data).toHaveLength(0);
+        expect((await suspClient.from('test_evidence').select('id').eq('project_id', testProjectAId)).data).toHaveLength(0);
+        expect((await suspClient.from('ai_insights').select('id').eq('project_id', testProjectAId)).data).toHaveLength(0);
+
+        const { error: suspInsSnapErr } = await suspClient.from('deployment_snapshots').insert({
+          id: crypto.randomUUID(),
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          deployment_status: 'READY',
+        });
+        expect(suspInsSnapErr?.code).toBe('42501');
+
+        const catalogAudit = queryLocalSecurityCatalogAudit();
+        expect(catalogAudit).not.toBeNull();
+        expect(catalogAudit?.publicTablesCount).toBe(55);
+        expect(catalogAudit?.publicPoliciesCount).toBe(141);
+        expect(catalogAudit?.publicServiceRolePoliciesCount).toBe(0);
+        expect(catalogAudit?.duplicatePoliciesCount).toBe(0);
+        expect(catalogAudit?.clientDdlGrantsRemaining).toBe(0);
+        expect(catalogAudit?.anonWriteGrantsRemaining).toBe(0);
+        expect(catalogAudit?.workerRpcGrants).toEqual([
+          { name: 'acquire_execution_job', anonExec: false, authExec: false, srvExec: true },
+          { name: 'fail_exhausted_stale_jobs', anonExec: false, authExec: false, srvExec: true },
+          { name: 'heartbeat_execution_job', anonExec: false, authExec: false, srvExec: true },
+        ]);
       }
     });
   });

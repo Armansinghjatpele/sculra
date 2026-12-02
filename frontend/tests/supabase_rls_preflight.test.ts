@@ -21,6 +21,7 @@ import {
   DEFAULT_LOCAL_ANON_KEY,
   DEFAULT_LOCAL_SERVICE_ROLE_KEY,
   queryLocalDatabaseProvenance,
+  queryLocalSecurityCatalogAudit,
 } from './helpers/supabase_rls_preflight';
 
 // Helper to create valid mock JWTs for unit testing the preflight parser
@@ -354,6 +355,36 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       registry.recordCredentialSecret('sec-1');
       registry.recordCredentialRotation('rot-1');
       registry.recordCredentialAccessLog('log-1');
+      registry.recordNotification('notif-1');
+      registry.recordNotificationSubscription('sub-1');
+      registry.recordNotificationDelivery('ndel-1');
+      registry.recordNotificationDeliveryAttempt('natt-1');
+      registry.recordIncident('inc-1');
+      registry.recordNotificationIncidentEvent('nie-1');
+      registry.recordNotificationSuppression('nsup-1');
+      registry.recordChangeAnalysis('ca-1');
+      registry.recordCicdGateResult('cgr-1');
+      registry.recordCicdWebhookEvent('cwe-1');
+      registry.recordQaCampaignTask('qct-1');
+      registry.recordQaHistorySignal('qhs-1');
+      registry.recordReport('rep-1');
+      registry.recordAiInsight('aii-1');
+      registry.recordActivityEvent('act-1');
+      registry.recordDeploymentEvent('dev-1');
+      registry.recordDeploymentSnapshot('dsnap-1');
+      registry.recordProductionSignal('psig-1');
+      registry.recordSignalCorrelation('scorr-1');
+      registry.recordQaFeedbackMemory('qfm-1');
+      registry.recordQaTriggerDecision('qtd-1');
+      registry.recordAutonomousDecision('adec-1');
+      registry.recordAutonomousEvent('aev-1');
+      registry.recordIssueRemediationAnalysis('ira-1');
+      registry.recordFixEvidence('fev-1');
+      registry.recordIssueOccurrence('iocc-1');
+      registry.recordTestEvidence('tev-1');
+      registry.recordProjectSource('src-1');
+      registry.recordSourceSnapshot('ssnap-1');
+      registry.recordSourceHealthObservation('sho-1');
 
       const cleanedTables: string[] = [];
       const createChainedQueryMock = (defaultResolve: any) => {
@@ -395,6 +426,23 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
       expect(cleanedTables.indexOf('credential_rotations')).toBeLessThan(cleanedTables.indexOf('credential_records'));
       expect(cleanedTables.indexOf('credential_access_logs')).toBeLessThan(cleanedTables.indexOf('credential_records'));
       expect(cleanedTables.indexOf('credential_records')).toBeLessThan(cleanedTables.indexOf('projects'));
+      expect(cleanedTables.indexOf('notification_delivery_attempts')).toBeLessThan(cleanedTables.indexOf('notification_deliveries'));
+      expect(cleanedTables.indexOf('notification_incident_events')).toBeLessThan(cleanedTables.indexOf('notification_incidents'));
+      expect(cleanedTables.indexOf('signal_correlations')).toBeLessThan(cleanedTables.indexOf('production_signals'));
+      expect(cleanedTables.indexOf('qa_feedback_memory')).toBeLessThan(cleanedTables.indexOf('production_signals'));
+      expect(cleanedTables.indexOf('qa_trigger_decisions')).toBeLessThan(cleanedTables.indexOf('deployment_events'));
+      expect(cleanedTables.indexOf('deployment_events')).toBeLessThan(cleanedTables.indexOf('releases'));
+      expect(cleanedTables.indexOf('deployment_snapshots')).toBeLessThan(cleanedTables.indexOf('deployments'));
+      expect(cleanedTables.indexOf('production_signals')).toBeLessThan(cleanedTables.indexOf('project_environments'));
+      expect(cleanedTables.indexOf('issue_occurrences')).toBeLessThan(cleanedTables.indexOf('test_evidence'));
+      expect(cleanedTables.indexOf('test_evidence')).toBeLessThan(cleanedTables.indexOf('test_runs'));
+      expect(cleanedTables.indexOf('ai_insights')).toBeLessThan(cleanedTables.indexOf('test_runs'));
+      expect(cleanedTables.indexOf('reports')).toBeLessThan(cleanedTables.indexOf('test_runs'));
+      expect(cleanedTables.indexOf('qa_campaign_tasks')).toBeLessThan(cleanedTables.indexOf('qa_campaigns'));
+      expect(cleanedTables.indexOf('source_snapshots')).toBeLessThan(cleanedTables.indexOf('project_sources'));
+      expect(cleanedTables.indexOf('source_health_observations')).toBeLessThan(cleanedTables.indexOf('project_sources'));
+      expect(cleanedTables.indexOf('fix_evidence')).toBeLessThan(cleanedTables.indexOf('fix_remediations'));
+      expect(cleanedTables.indexOf('autonomous_events')).toBeLessThan(cleanedTables.indexOf('fix_remediations'));
 
       const verifyRes = await registry.verifyCleanedUp(mockAdminClient);
       expect(verifyRes.clean).toBe(true);
@@ -1086,6 +1134,20 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
         expect(typeof res.serverVersion).toBe('string');
       } else {
         expect(res).toBeNull();
+      }
+    });
+
+    it('queryLocalSecurityCatalogAudit safely handles local Docker catalog inspection', () => {
+      const audit = queryLocalSecurityCatalogAudit();
+      if (audit !== null) {
+        expect(audit.publicTablesCount).toBeGreaterThanOrEqual(55);
+        expect(audit.publicServiceRolePoliciesCount).toBe(0);
+        expect(audit.duplicatePoliciesCount).toBe(0);
+        expect(audit.clientDdlGrantsRemaining).toBe(0);
+        expect(audit.anonWriteGrantsRemaining).toBe(0);
+        expect(audit.workerRpcGrants.length).toBe(3);
+      } else {
+        expect(audit).toBeNull();
       }
     });
   });
