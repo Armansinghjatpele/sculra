@@ -326,6 +326,62 @@ describe('Supabase RLS Preflight & Safety Engine', () => {
         expect(verifiedTables).toContain(table);
       }
     });
+
+    it('cleans up and verifies all Tier 1 and Tier 2 high-risk fixture categories in reverse dependency order', async () => {
+      const registry = new TestFixtureRegistry();
+      registry.recordOrg('org-1');
+      registry.recordMembership('org-1', 'user-1');
+      registry.recordProject('proj-1');
+      registry.recordEnvironment('env-1');
+      registry.recordDeployment('dep-1');
+      registry.recordRelease('rel-1');
+      registry.recordReleaseGatePolicy('pol-1');
+      registry.recordReleaseGateDecision('gdec-1');
+      registry.recordReleaseGateApproval('gapp-1');
+      registry.recordHumanApproval('happ-1');
+      registry.recordReleaseImpact('imp-1');
+      registry.recordReleaseCheck('chk-1');
+      registry.recordReleaseDecision('rdec-1');
+      registry.recordCredentialRecord('cred-1');
+      registry.recordCredentialSecret('sec-1');
+      registry.recordCredentialRotation('rot-1');
+      registry.recordCredentialAccessLog('log-1');
+
+      const cleanedTables: string[] = [];
+      const createChainedQueryMock = (defaultResolve: any) => {
+        const queryMock: any = {};
+        queryMock.in = vi.fn().mockResolvedValue(defaultResolve);
+        queryMock.eq = vi.fn().mockImplementation(() => queryMock);
+        queryMock.then = (onfulfilled: any, onrejected: any) =>
+          Promise.resolve(defaultResolve).then(onfulfilled, onrejected);
+        return queryMock;
+      };
+
+      const mockAdminClient = {
+        from: vi.fn().mockImplementation((table: string) => ({
+          delete: () => {
+            cleanedTables.push(table);
+            return createChainedQueryMock({ error: null });
+          },
+          select: () => createChainedQueryMock({ data: [], error: null }),
+        })),
+      } as any;
+
+      const cleanRes = await registry.cleanup(mockAdminClient);
+      expect(cleanRes.success).toBe(true);
+      expect(cleanedTables.indexOf('release_gate_approvals')).toBeLessThan(cleanedTables.indexOf('release_gate_decisions'));
+      expect(cleanedTables.indexOf('release_gate_decisions')).toBeLessThan(cleanedTables.indexOf('release_gate_policies'));
+      expect(cleanedTables.indexOf('release_checks')).toBeLessThan(cleanedTables.indexOf('releases'));
+      expect(cleanedTables.indexOf('releases')).toBeLessThan(cleanedTables.indexOf('project_environments'));
+      expect(cleanedTables.indexOf('project_environments')).toBeLessThan(cleanedTables.indexOf('credential_records'));
+      expect(cleanedTables.indexOf('credential_secrets')).toBeLessThan(cleanedTables.indexOf('credential_records'));
+      expect(cleanedTables.indexOf('credential_rotations')).toBeLessThan(cleanedTables.indexOf('credential_records'));
+      expect(cleanedTables.indexOf('credential_access_logs')).toBeLessThan(cleanedTables.indexOf('credential_records'));
+      expect(cleanedTables.indexOf('credential_records')).toBeLessThan(cleanedTables.indexOf('projects'));
+
+      const verifyRes = await registry.verifyCleanedUp(mockAdminClient);
+      expect(verifyRes.clean).toBe(true);
+    });
   });
 
   // ----------------------------------------------------------------------------

@@ -20,6 +20,8 @@ import {
   TestFixtureRegistry,
   sanitizeErrorMessage,
   queryLocalDatabaseProvenance,
+  signHs256Jwt,
+  DEFAULT_LOCAL_JWT_SECRET,
 } from './helpers/supabase_rls_preflight';
 
 // ------------------------------------------------------------------------------
@@ -36,6 +38,7 @@ const runOrSkip = preflight.isReady ? describe : describe.skip;
 runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', () => {
   let adminClient: SupabaseClient;
   let tenantAClient: SupabaseClient;
+  let tenantAMemberClient: SupabaseClient | null = null;
   let tenantBClient: SupabaseClient;
   let personalUserCClient: SupabaseClient;
   let unauthenticatedClient: SupabaseClient;
@@ -56,9 +59,20 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
   const testIssueAId = crypto.randomUUID();
   const testIssueBId = crypto.randomUUID();
   const testEnvironmentAId = crypto.randomUUID();
+  const testEnvironmentBId = crypto.randomUUID();
+  const testPersonalEnvironmentCId = crypto.randomUUID();
+  const testCredentialAId = crypto.randomUUID();
+  const testCredentialBId = crypto.randomUUID();
+  const testCredentialSecretAId = crypto.randomUUID();
+  const testCredentialSecretBId = crypto.randomUUID();
+  const testCredentialRotationAId = crypto.randomUUID();
+  const testCredentialRotationBId = crypto.randomUUID();
+  const testCredentialAccessLogAId = crypto.randomUUID();
+  const testCredentialAccessLogBId = crypto.randomUUID();
 
   // Extract authentic Clerk user identifiers from validated JWT claims (no fallback to synthetic orgs)
   const userAId = preflight.config?.tenantA.sub || '';
+  const userAMemberId = `user_local_member_a_${crypto.randomUUID().slice(0, 8)}`;
   const userBId = preflight.config?.tenantB.sub || '';
   const userCId = preflight.config?.userC.sub || '';
   const userDId = preflight.config?.userD?.sub || `user_other_personal_${crypto.randomUUID().slice(0, 8)}`;
@@ -121,6 +135,34 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         },
       },
     });
+
+    if (preflight.config.isLocal) {
+      const localSecret =
+        process.env.LOCAL_SUPABASE_JWT_SECRET?.trim() ||
+        process.env.SUPABASE_JWT_SECRET?.trim() ||
+        DEFAULT_LOCAL_JWT_SECRET;
+      const now = Math.floor(Date.now() / 1000);
+      const memberJwt = signHs256Jwt(
+        {
+          sub: userAMemberId,
+          org_id: tenantA.orgId,
+          role: 'authenticated',
+          aud: 'authenticated',
+          app_metadata: { provider: 'clerk' },
+          exp: now + 86400,
+          iat: now,
+        },
+        localSecret
+      );
+      tenantAMemberClient = createClient(url, anonKey, {
+        auth: { persistSession: false },
+        global: {
+          headers: {
+            Authorization: `Bearer ${memberJwt}`,
+          },
+        },
+      });
+    }
 
     // 5. Provision Disposable Test Fixtures with atomic error checking & tracking
     try {
@@ -289,8 +331,10 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
       ]);
       if (prefErr) throw new Error(`Setup error (notification_preferences): ${sanitizeErrorMessage(prefErr.message)}`);
 
-      // Project Environments (for deployment boundary verification)
+      // Project Environments (for deployment and release boundary verification)
       fixtureRegistry.recordEnvironment(testEnvironmentAId);
+      fixtureRegistry.recordEnvironment(testEnvironmentBId);
+      fixtureRegistry.recordEnvironment(testPersonalEnvironmentCId);
       const { error: envErr } = await adminClient.from('project_environments').upsert([
         {
           id: testEnvironmentAId,
@@ -303,8 +347,131 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
           status: 'ACTIVE',
           health_status: 'HEALTHY',
         },
+        {
+          id: testEnvironmentBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          name: 'Environment Tenant B',
+          slug: `env-tenant-b-${testEnvironmentBId.slice(0, 6)}`,
+          type: 'STAGING',
+          base_url: 'https://staging.tenant-b.example.com',
+          status: 'ACTIVE',
+          health_status: 'HEALTHY',
+        },
+        {
+          id: testPersonalEnvironmentCId,
+          organization_id: null,
+          project_id: testPersonalProjectCId,
+          name: 'Environment Personal C',
+          slug: `env-personal-c-${testPersonalEnvironmentCId.slice(0, 6)}`,
+          type: 'STAGING',
+          base_url: 'https://staging.personal-c.example.com',
+          status: 'ACTIVE',
+          health_status: 'HEALTHY',
+        },
       ]);
       if (envErr) throw new Error(`Setup error (project_environments): ${sanitizeErrorMessage(envErr.message)}`);
+
+      // Tier 1: Disposable Credential Vault Fixtures (synthetic values only)
+      fixtureRegistry.recordCredentialRecord(testCredentialAId);
+      fixtureRegistry.recordCredentialRecord(testCredentialBId);
+      const { error: credErr } = await adminClient.from('credential_records').upsert([
+        {
+          id: testCredentialAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          provider: 'GITHUB',
+          credential_type: 'GITHUB_TOKEN',
+          display_name: 'Tenant A Synthetic Credential',
+          status: 'ACTIVE',
+          scope: 'READ_ONLY',
+          created_by: userAId,
+        },
+        {
+          id: testCredentialBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          provider: 'OPENAI',
+          credential_type: 'OPENAI_API_KEY',
+          display_name: 'Tenant B Synthetic Credential',
+          status: 'ACTIVE',
+          scope: 'READ_ONLY',
+          created_by: userBId,
+        },
+      ]);
+      if (credErr) throw new Error(`Setup error (credential_records): ${sanitizeErrorMessage(credErr.message)}`);
+
+      fixtureRegistry.recordCredentialSecret(testCredentialSecretAId);
+      fixtureRegistry.recordCredentialSecret(testCredentialSecretBId);
+      const { error: secretErr } = await adminClient.from('credential_secrets').upsert([
+        {
+          id: testCredentialSecretAId,
+          credential_id: testCredentialAId,
+          encrypted_data: 'disposable_synthetic_ciphertext_a',
+          iv: 'disposable_iv_a',
+          auth_tag: 'disposable_tag_a',
+          key_version: 'v1',
+          algorithm: 'AES-256-GCM',
+        },
+        {
+          id: testCredentialSecretBId,
+          credential_id: testCredentialBId,
+          encrypted_data: 'disposable_synthetic_ciphertext_b',
+          iv: 'disposable_iv_b',
+          auth_tag: 'disposable_tag_b',
+          key_version: 'v1',
+          algorithm: 'AES-256-GCM',
+        },
+      ]);
+      if (secretErr) throw new Error(`Setup error (credential_secrets): ${sanitizeErrorMessage(secretErr.message)}`);
+
+      fixtureRegistry.recordCredentialRotation(testCredentialRotationAId);
+      fixtureRegistry.recordCredentialRotation(testCredentialRotationBId);
+      const { error: rotErr } = await adminClient.from('credential_rotations').upsert([
+        {
+          id: testCredentialRotationAId,
+          credential_id: testCredentialAId,
+          old_key_version: 'v1',
+          new_key_version: 'v2',
+          initiated_by: userAId,
+          status: 'COMPLETED',
+        },
+        {
+          id: testCredentialRotationBId,
+          credential_id: testCredentialBId,
+          old_key_version: 'v1',
+          new_key_version: 'v2',
+          initiated_by: userBId,
+          status: 'COMPLETED',
+        },
+      ]);
+      if (rotErr) throw new Error(`Setup error (credential_rotations): ${sanitizeErrorMessage(rotErr.message)}`);
+
+      fixtureRegistry.recordCredentialAccessLog(testCredentialAccessLogAId);
+      fixtureRegistry.recordCredentialAccessLog(testCredentialAccessLogBId);
+      const { error: logErr } = await adminClient.from('credential_access_logs').upsert([
+        {
+          id: testCredentialAccessLogAId,
+          credential_id: testCredentialAId,
+          actor_type: 'SERVICE',
+          actor_id: 'worker_test_a',
+          service_identity: 'sculra-worker',
+          purpose: 'TEST_EXECUTION',
+          provider: 'GITHUB',
+          result: 'SUCCESS',
+        },
+        {
+          id: testCredentialAccessLogBId,
+          credential_id: testCredentialBId,
+          actor_type: 'SERVICE',
+          actor_id: 'worker_test_b',
+          service_identity: 'sculra-worker',
+          purpose: 'TEST_EXECUTION',
+          provider: 'OPENAI',
+          result: 'SUCCESS',
+        },
+      ]);
+      if (logErr) throw new Error(`Setup error (credential_access_logs): ${sanitizeErrorMessage(logErr.message)}`);
     } catch (setupErr: any) {
       // Partial setup failure: cleanup already recorded resources and report both errors if rollback fails
       const sanitizedSetupMsg = sanitizeErrorMessage(setupErr?.message || String(setupErr));
@@ -1100,5 +1267,1540 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
     expect(verifyIntactPolErr).toBeNull();
     expect(intactPol?.project_id).toBe(testProjectAId);
     expect(intactPol?.organization_id).toBe(testOrgAId);
+  });
+
+  // ============================================================================
+  // TIER 1 — CREDENTIALS & SECRETS ISOLATION (PROMPT 82)
+  // ============================================================================
+  describe('Tier 1 — Credentials & Secrets RLS', () => {
+    beforeAll(async () => {
+      if (!tenantAMemberClient) return;
+      fixtureRegistry.recordMembership(testOrgAId, userAMemberId);
+      const { error: memErr } = await adminClient.from('organization_memberships').upsert([
+        { organization_id: testOrgAId, clerk_user_id: userAMemberId, role: 'developer', status: 'active' },
+      ]);
+      if (memErr) throw new Error(`Setup error (member organization_memberships): ${sanitizeErrorMessage(memErr.message)}`);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 16: Credential records & credential_secrets confidentiality & RBAC
+    // --------------------------------------------------------------------------
+    it('16. Credential records and secret envelopes enforce cross-tenant isolation, RBAC, and service-role-only secrets access', async () => {
+    // Positive control: Org A admin & non-admin member can view safe credential metadata in their org
+    const { data: ownCredA, error: ownCredErr } = await tenantAClient
+      .from('credential_records')
+      .select('id, organization_id, project_id, display_name, status')
+      .eq('id', testCredentialAId)
+      .maybeSingle();
+    expect(ownCredErr).toBeNull();
+    expect(ownCredA?.id).toBe(testCredentialAId);
+
+    if (tenantAMemberClient) {
+      const { data: memberCredA, error: memberReadErr } = await tenantAMemberClient
+        .from('credential_records')
+        .select('id, organization_id')
+        .eq('id', testCredentialAId)
+        .maybeSingle();
+      expect(memberReadErr).toBeNull();
+      expect(memberCredA?.id).toBe(testCredentialAId);
+    }
+
+    // Positive control: Service-role backend can read credential_secrets (check existence without printing envelope)
+    const { data: svcSecrets, error: svcSecretErr } = await adminClient
+      .from('credential_secrets')
+      .select('id, credential_id, key_version, algorithm')
+      .eq('credential_id', testCredentialAId);
+    expect(svcSecretErr).toBeNull();
+    expect(svcSecrets).toHaveLength(1);
+
+    // Positive control: Org A admin can create, update, and delete its own disposable credential record
+    const disposableCredId = crypto.randomUUID();
+    fixtureRegistry.recordCredentialRecord(disposableCredId);
+    const { data: createdCred, error: createCredErr } = await tenantAClient
+      .from('credential_records')
+      .insert({
+        id: disposableCredId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        provider: 'GENERIC_HTTP',
+        credential_type: 'API_KEY',
+        display_name: 'Disposable Tenant A Credential',
+        created_by: userAId,
+      })
+      .select('id, display_name');
+    expect(createCredErr).toBeNull();
+    expect(createdCred).toHaveLength(1);
+
+    const { data: updatedOwnCred, error: updateOwnErr } = await tenantAClient
+      .from('credential_records')
+      .update({ display_name: 'Updated Disposable Credential' })
+      .eq('id', disposableCredId)
+      .select('id, display_name');
+    expect(updateOwnErr).toBeNull();
+    expect(updatedOwnCred).toHaveLength(1);
+    expect(updatedOwnCred![0].display_name).toBe('Updated Disposable Credential');
+
+    const { error: deleteOwnErr } = await tenantAClient
+      .from('credential_records')
+      .delete()
+      .eq('id', disposableCredId);
+    expect(deleteOwnErr).toBeNull();
+
+    // Negative control: Cross-tenant confidentiality (Tenant A and Personal User C cannot read Tenant B or Org A)
+    const { data: crossCredB, error: crossReadErr } = await tenantAClient
+      .from('credential_records')
+      .select('id')
+      .eq('id', testCredentialBId);
+    expect(crossReadErr).toBeNull();
+    expect(crossCredB).toHaveLength(0);
+
+    const { data: personalCredA, error: personalReadErr } = await personalUserCClient
+      .from('credential_records')
+      .select('id')
+      .in('id', [testCredentialAId, testCredentialBId]);
+    expect(personalReadErr).toBeNull();
+    expect(personalCredA).toHaveLength(0);
+
+    // Personal workspace credential insert is denied by current org-scoped policy
+    const personalAttemptId = crypto.randomUUID();
+    fixtureRegistry.recordCredentialRecord(personalAttemptId);
+    const { data: personalInsertData, error: personalInsertErr } = await personalUserCClient
+      .from('credential_records')
+      .insert({
+        id: personalAttemptId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        provider: 'GENERIC_HTTP',
+        credential_type: 'API_KEY',
+        display_name: 'Personal Credential Attempt',
+        created_by: userCId,
+      })
+      .select('id');
+    expect(personalInsertData).toBeNull();
+    expect(personalInsertErr?.code).toBe('42501');
+
+    // Confidentiality of credential_secrets: even Org A admin, developer, Tenant B, Personal User C, and anon are denied
+    for (const client of [tenantAClient, tenantBClient, personalUserCClient, unauthenticatedClient]) {
+      const { data: leakedSecrets, error: secReadErr } = await client
+        .from('credential_secrets')
+        .select('id, credential_id')
+        .in('credential_id', [testCredentialAId, testCredentialBId]);
+      expect(secReadErr).toBeNull();
+      expect(leakedSecrets).toHaveLength(0);
+    }
+
+    const injectedSecretId = crypto.randomUUID();
+    fixtureRegistry.recordCredentialSecret(injectedSecretId);
+    const { data: injectedSecret, error: injectSecErr } = await tenantAClient
+      .from('credential_secrets')
+      .insert({
+        id: injectedSecretId,
+        credential_id: testCredentialAId,
+        encrypted_data: 'unauthorized_overwrite',
+        iv: 'iv_bad',
+        auth_tag: 'tag_bad',
+      })
+      .select('id');
+    expect(injectedSecret).toBeNull();
+    expect(injectSecErr?.code).toBe('42501');
+
+    // Negative control: Cross-tenant update/delete and org reassignment rejected
+    const { data: crossUpdatedCred, error: crossUpErr } = await tenantAClient
+      .from('credential_records')
+      .update({ display_name: 'Tampered Tenant B Cred' })
+      .eq('id', testCredentialBId)
+      .select('id');
+    expect(crossUpErr).toBeNull();
+    expect(crossUpdatedCred).toHaveLength(0);
+
+    const { data: crossDeletedCred, error: crossDelErr } = await tenantAClient
+      .from('credential_records')
+      .delete()
+      .eq('id', testCredentialBId)
+      .select('id');
+    expect(crossDelErr).toBeNull();
+    expect(crossDeletedCred).toHaveLength(0);
+
+    const { data: reassignedCred } = await tenantAClient
+      .from('credential_records')
+      .update({ organization_id: testOrgBId })
+      .eq('id', testCredentialAId)
+      .select('id');
+    expect(reassignedCred === null || reassignedCred.length === 0).toBe(true);
+
+    // Negative control: Non-admin member cannot mutate credential_records in own org
+    if (tenantAMemberClient) {
+      const memberAttemptId = crypto.randomUUID();
+      fixtureRegistry.recordCredentialRecord(memberAttemptId);
+      const { data: memberIns, error: memberInsErr } = await tenantAMemberClient
+        .from('credential_records')
+        .insert({
+          id: memberAttemptId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          provider: 'GITHUB',
+          credential_type: 'API_KEY',
+          display_name: 'Member Attempt',
+          created_by: userAMemberId,
+        })
+        .select('id');
+      expect(memberIns).toBeNull();
+      expect(memberInsErr?.code).toBe('42501');
+
+      const { data: memberUp, error: memberUpErr } = await tenantAMemberClient
+        .from('credential_records')
+        .update({ display_name: 'Member Tampered' })
+        .eq('id', testCredentialAId)
+        .select('id');
+      expect(memberUpErr).toBeNull();
+      expect(memberUp).toHaveLength(0);
+    }
+
+    // Verify intact DB state via adminClient
+    const { data: intactB } = await adminClient
+      .from('credential_records')
+      .select('display_name, organization_id')
+      .eq('id', testCredentialBId)
+      .single();
+    expect(intactB?.display_name).toBe('Tenant B Synthetic Credential');
+    expect(intactB?.organization_id).toBe(testOrgBId);
+
+    const { data: intactA } = await adminClient
+      .from('credential_records')
+      .select('display_name, organization_id')
+      .eq('id', testCredentialAId)
+      .single();
+    expect(intactA?.display_name).toBe('Tenant A Synthetic Credential');
+    expect(intactA?.organization_id).toBe(testOrgAId);
+  });
+
+  // ----------------------------------------------------------------------------
+  // Scenario 17: Credential records project/organization cross-tenant alignment
+  // ----------------------------------------------------------------------------
+  it('17. Credential records cannot reference a project belonging to another organization', async () => {
+    const mismatchedCredId = crypto.randomUUID();
+    const disposableValidCredId = crypto.randomUUID();
+    fixtureRegistry.recordCredentialRecord(mismatchedCredId);
+    fixtureRegistry.recordCredentialRecord(disposableValidCredId);
+
+    // Execute INSERT mismatch
+    const { data: insertedMismatch, error: insertMismatchErr } = await tenantAClient
+      .from('credential_records')
+      .insert({
+        id: mismatchedCredId,
+        organization_id: testOrgAId,
+        project_id: testProjectBId,
+        provider: 'GITHUB',
+        credential_type: 'GITHUB_TOKEN',
+        display_name: 'Cross-Tenant Project Mismatch Credential',
+        created_by: userAId,
+      })
+      .select('id');
+
+    // Check if Tenant B can read the mismatched credential metadata via project_id SELECT policy
+    const { data: leakedToB } = await tenantBClient
+      .from('credential_records')
+      .select('id')
+      .eq('id', mismatchedCredId);
+
+    // Execute UPDATE mismatch on a disposable Org A credential
+    await adminClient.from('credential_records').insert({
+      id: disposableValidCredId,
+      organization_id: testOrgAId,
+      project_id: testProjectAId,
+      provider: 'GITHUB',
+      credential_type: 'GITHUB_TOKEN',
+      display_name: 'Disposable Valid Cred A',
+      created_by: userAId,
+    });
+
+    const { data: updatedMismatch, error: updateMismatchErr } = await tenantAClient
+      .from('credential_records')
+      .update({ project_id: testProjectBId })
+      .eq('id', disposableValidCredId)
+      .select('id');
+
+    expect({
+      insertBlocked: insertMismatchErr?.code === '42501' && insertedMismatch === null,
+      updateBlocked: Boolean(updateMismatchErr) || (updatedMismatch !== null && updatedMismatch.length === 0),
+      tenantBHidden: (leakedToB?.length ?? 0) === 0,
+    }).toEqual({
+      insertBlocked: true,
+      updateBlocked: true,
+      tenantBHidden: true,
+    });
+  });
+
+  // ----------------------------------------------------------------------------
+  // Scenario 18: Credential rotations and access logs confidentiality & immutability
+  // ----------------------------------------------------------------------------
+  it('18. Credential rotations and access logs enforce admin-only tenant read and prevent client-side mutation/fabrication', async () => {
+    // Positive controls: Org A admin can view rotations and access logs for Org A credentials
+    const { data: ownRotA, error: rotReadErr } = await tenantAClient
+      .from('credential_rotations')
+      .select('id, credential_id, status')
+      .eq('id', testCredentialRotationAId);
+    expect(rotReadErr).toBeNull();
+    expect(ownRotA).toHaveLength(1);
+
+    const { data: ownLogA, error: logReadErr } = await tenantAClient
+      .from('credential_access_logs')
+      .select('id, credential_id, result')
+      .eq('id', testCredentialAccessLogAId);
+    expect(logReadErr).toBeNull();
+    expect(ownLogA).toHaveLength(1);
+
+    // Negative control: Tenant A admin cannot read Tenant B rotations or access logs
+    const { data: crossRotB, error: crossRotErr } = await tenantAClient
+      .from('credential_rotations')
+      .select('id')
+      .eq('id', testCredentialRotationBId);
+    expect(crossRotErr).toBeNull();
+    expect(crossRotB).toHaveLength(0);
+
+    const { data: crossLogB, error: crossLogErr } = await tenantAClient
+      .from('credential_access_logs')
+      .select('id')
+      .eq('id', testCredentialAccessLogBId);
+    expect(crossLogErr).toBeNull();
+    expect(crossLogB).toHaveLength(0);
+
+    // Negative control: Non-admin Org A developer cannot view rotations or access logs
+    if (tenantAMemberClient) {
+      const { data: memberRotA } = await tenantAMemberClient
+        .from('credential_rotations')
+        .select('id')
+        .eq('id', testCredentialRotationAId);
+      expect(memberRotA).toHaveLength(0);
+
+      const { data: memberLogA } = await tenantAMemberClient
+        .from('credential_access_logs')
+        .select('id')
+        .eq('id', testCredentialAccessLogAId);
+      expect(memberLogA).toHaveLength(0);
+    }
+
+    // Negative control: Personal user C & anon cannot read any rotations or access logs
+    for (const client of [personalUserCClient, unauthenticatedClient]) {
+      const { data: rots } = await client
+        .from('credential_rotations')
+        .select('id')
+        .in('id', [testCredentialRotationAId, testCredentialRotationBId]);
+      expect(rots).toHaveLength(0);
+
+      const { data: logs } = await client
+        .from('credential_access_logs')
+        .select('id')
+        .in('id', [testCredentialAccessLogAId, testCredentialAccessLogBId]);
+      expect(logs).toHaveLength(0);
+    }
+
+    // Negative control: Even Org A admin cannot insert, update, or delete credential_rotations
+    const fakeRotId = crypto.randomUUID();
+    fixtureRegistry.recordCredentialRotation(fakeRotId);
+    const { data: fakeRot, error: fakeRotErr } = await tenantAClient
+      .from('credential_rotations')
+      .insert({
+        id: fakeRotId,
+        credential_id: testCredentialAId,
+        old_key_version: 'v2',
+        new_key_version: 'v3',
+        initiated_by: userAId,
+        status: 'COMPLETED',
+      })
+      .select('id');
+    expect(fakeRot).toBeNull();
+    expect(fakeRotErr?.code).toBe('42501');
+
+    const { data: modRot } = await tenantAClient
+      .from('credential_rotations')
+      .update({ status: 'FAILED' })
+      .eq('id', testCredentialRotationAId)
+      .select('id');
+    expect(modRot).toHaveLength(0);
+
+    // Negative control: Even Org A admin cannot fabricate, update, or delete credential_access_logs
+    const fakeLogId = crypto.randomUUID();
+    fixtureRegistry.recordCredentialAccessLog(fakeLogId);
+    const { data: fakeLog, error: fakeLogErr } = await tenantAClient
+      .from('credential_access_logs')
+      .insert({
+        id: fakeLogId,
+        credential_id: testCredentialAId,
+        actor_type: 'USER',
+        actor_id: userAId,
+        service_identity: 'spoofed-client',
+        purpose: 'FABRICATED',
+        provider: 'GITHUB',
+        result: 'SUCCESS',
+      })
+      .select('id');
+    expect(fakeLog).toBeNull();
+    expect(fakeLogErr?.code).toBe('42501');
+
+    const { data: modLog } = await tenantAClient
+      .from('credential_access_logs')
+      .update({ result: 'DENIED' })
+      .eq('id', testCredentialAccessLogAId)
+      .select('id');
+    expect(modLog).toHaveLength(0);
+
+    // Verify DB records intact
+    const { data: intactRot } = await adminClient
+      .from('credential_rotations')
+      .select('status')
+      .eq('id', testCredentialRotationAId)
+      .single();
+    expect(intactRot?.status).toBe('COMPLETED');
+
+    const { data: intactLog } = await adminClient
+      .from('credential_access_logs')
+      .select('result')
+      .eq('id', testCredentialAccessLogAId)
+      .single();
+    expect(intactLog?.result).toBe('SUCCESS');
+    });
+  });
+
+  // ============================================================================
+  // TIER 2 — RELEASE GATES, RELEASES & APPROVALS ISOLATION (PROMPT 82)
+  // ============================================================================
+  describe('Tier 2 — Release Gates & Approvals RLS', () => {
+    const testReleaseAId = crypto.randomUUID();
+    const testReleaseBId = crypto.randomUUID();
+    const testPersonalReleaseCId = crypto.randomUUID();
+    const testReleaseCheckAId = crypto.randomUUID();
+    const testReleaseCheckBId = crypto.randomUUID();
+    const testPersonalReleaseCheckCId = crypto.randomUUID();
+    const testTier2PolicyAId = crypto.randomUUID();
+    const testTier2PolicyBId = crypto.randomUUID();
+    const testGateDecisionAId = crypto.randomUUID();
+    const testGateDecisionBId = crypto.randomUUID();
+    const testGateApprovalAId = crypto.randomUUID();
+    const testGateApprovalBId = crypto.randomUUID();
+    const testHumanApprovalAId = crypto.randomUUID();
+    const testHumanApprovalBId = crypto.randomUUID();
+    const testPersonalHumanApprovalCId = crypto.randomUUID();
+    const testReleaseImpactAId = crypto.randomUUID();
+    const testReleaseImpactBId = crypto.randomUUID();
+    const testReleaseDecisionAId = crypto.randomUUID();
+    const testReleaseDecisionBId = crypto.randomUUID();
+    const futureExpiry = new Date(Date.now() + 86400 * 1000).toISOString();
+
+    beforeAll(async () => {
+      fixtureRegistry.recordRelease(testReleaseAId);
+      fixtureRegistry.recordRelease(testReleaseBId);
+      fixtureRegistry.recordRelease(testPersonalReleaseCId);
+      const { error: relErr } = await adminClient.from('releases').upsert([
+        {
+          id: testReleaseAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          environment_id: testEnvironmentAId,
+          version: 'v1.0.0-a',
+          commit_sha: 'commit_rel_a',
+          status: 'READY',
+        },
+        {
+          id: testReleaseBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          environment_id: testEnvironmentBId,
+          version: 'v1.0.0-b',
+          commit_sha: 'commit_rel_b',
+          status: 'READY',
+        },
+        {
+          id: testPersonalReleaseCId,
+          organization_id: null,
+          project_id: testPersonalProjectCId,
+          environment_id: testPersonalEnvironmentCId,
+          version: 'v1.0.0-c',
+          commit_sha: 'commit_rel_c',
+          status: 'READY',
+        },
+      ]);
+      if (relErr) throw new Error(`Setup error (releases): ${sanitizeErrorMessage(relErr.message)}`);
+
+      fixtureRegistry.recordReleaseCheck(testReleaseCheckAId);
+      fixtureRegistry.recordReleaseCheck(testReleaseCheckBId);
+      fixtureRegistry.recordReleaseCheck(testPersonalReleaseCheckCId);
+      const { error: chkErr } = await adminClient.from('release_checks').upsert([
+        {
+          id: testReleaseCheckAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          policy_level: 'STANDARD',
+          status: 'COMPLETED',
+          release_decision: 'RELEASE',
+        },
+        {
+          id: testReleaseCheckBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          release_id: testReleaseBId,
+          policy_level: 'STANDARD',
+          status: 'COMPLETED',
+          release_decision: 'DO_NOT_RELEASE',
+        },
+        {
+          id: testPersonalReleaseCheckCId,
+          organization_id: null,
+          project_id: testPersonalProjectCId,
+          release_id: testPersonalReleaseCId,
+          policy_level: 'SMOKE_ONLY',
+          status: 'COMPLETED',
+          release_decision: 'RELEASE',
+        },
+      ]);
+      if (chkErr) throw new Error(`Setup error (release_checks): ${sanitizeErrorMessage(chkErr.message)}`);
+
+      fixtureRegistry.recordReleaseGatePolicy(testTier2PolicyAId);
+      fixtureRegistry.recordReleaseGatePolicy(testTier2PolicyBId);
+      const { error: polErr } = await adminClient.from('release_gate_policies').upsert([
+        {
+          id: testTier2PolicyAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          name: 'Tier 2 Policy A',
+          version: '1.0.0',
+          rules: [],
+        },
+        {
+          id: testTier2PolicyBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          name: 'Tier 2 Policy B',
+          version: '1.0.0',
+          rules: [],
+        },
+      ]);
+      if (polErr) throw new Error(`Setup error (release_gate_policies): ${sanitizeErrorMessage(polErr.message)}`);
+
+      fixtureRegistry.recordReleaseGateDecision(testGateDecisionAId);
+      fixtureRegistry.recordReleaseGateDecision(testGateDecisionBId);
+      const { error: decErr } = await adminClient.from('release_gate_decisions').upsert([
+        {
+          id: testGateDecisionAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          policy_id: testTier2PolicyAId,
+          decision: 'REVIEW',
+          evaluated_by: userAId,
+        },
+        {
+          id: testGateDecisionBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          release_id: testReleaseBId,
+          policy_id: testTier2PolicyBId,
+          decision: 'REVIEW',
+          evaluated_by: userBId,
+        },
+      ]);
+      if (decErr) throw new Error(`Setup error (release_gate_decisions): ${sanitizeErrorMessage(decErr.message)}`);
+
+      fixtureRegistry.recordReleaseGateApproval(testGateApprovalAId);
+      fixtureRegistry.recordReleaseGateApproval(testGateApprovalBId);
+      const { error: appErr } = await adminClient.from('release_gate_approvals').upsert([
+        {
+          id: testGateApprovalAId,
+          decision_id: testGateDecisionAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          status: 'PENDING',
+          requester_id: userAId,
+          expires_at: futureExpiry,
+        },
+        {
+          id: testGateApprovalBId,
+          decision_id: testGateDecisionBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          release_id: testReleaseBId,
+          status: 'PENDING',
+          requester_id: userBId,
+          expires_at: futureExpiry,
+        },
+      ]);
+      if (appErr) throw new Error(`Setup error (release_gate_approvals): ${sanitizeErrorMessage(appErr.message)}`);
+
+      fixtureRegistry.recordHumanApproval(testHumanApprovalAId);
+      fixtureRegistry.recordHumanApproval(testHumanApprovalBId);
+      fixtureRegistry.recordHumanApproval(testPersonalHumanApprovalCId);
+      const { error: humErr } = await adminClient.from('human_approvals').upsert([
+        {
+          id: testHumanApprovalAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          action_type: 'RELEASE_GATE_OVERRIDE',
+          status: 'APPROVAL_REQUIRED',
+          source_sha: 'sha_hum_a',
+          risk_level: 'HIGH',
+          reason: 'Tenant A gate override',
+          requested_by: userAId,
+          expires_at: futureExpiry,
+        },
+        {
+          id: testHumanApprovalBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          action_type: 'RELEASE_GATE_OVERRIDE',
+          status: 'APPROVAL_REQUIRED',
+          source_sha: 'sha_hum_b',
+          risk_level: 'HIGH',
+          reason: 'Tenant B gate override',
+          requested_by: userBId,
+          expires_at: futureExpiry,
+        },
+        {
+          id: testPersonalHumanApprovalCId,
+          organization_id: null,
+          project_id: testPersonalProjectCId,
+          action_type: 'APPLY_REMEDIATION',
+          status: 'APPROVAL_REQUIRED',
+          source_sha: 'sha_hum_c',
+          risk_level: 'MEDIUM',
+          reason: 'Personal remediation approval',
+          requested_by: userCId,
+          expires_at: futureExpiry,
+        },
+      ]);
+      if (humErr) throw new Error(`Setup error (human_approvals): ${sanitizeErrorMessage(humErr.message)}`);
+
+      fixtureRegistry.recordReleaseImpact(testReleaseImpactAId);
+      fixtureRegistry.recordReleaseImpact(testReleaseImpactBId);
+      const { error: impErr } = await adminClient.from('release_impacts').upsert([
+        {
+          id: testReleaseImpactAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          status: 'LOW_IMPACT',
+        },
+        {
+          id: testReleaseImpactBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          release_id: testReleaseBId,
+          status: 'HIGH_IMPACT',
+        },
+      ]);
+      if (impErr) throw new Error(`Setup error (release_impacts): ${sanitizeErrorMessage(impErr.message)}`);
+
+      fixtureRegistry.recordReleaseDecision(testReleaseDecisionAId);
+      fixtureRegistry.recordReleaseDecision(testReleaseDecisionBId);
+      const { error: relDecErr } = await adminClient.from('release_decisions').upsert([
+        {
+          id: testReleaseDecisionAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          decision: 'APPROVE',
+          decided_by: userAId,
+          decided_by_role: 'admin',
+        },
+        {
+          id: testReleaseDecisionBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          release_id: testReleaseBId,
+          decision: 'BLOCK',
+          decided_by: userBId,
+          decided_by_role: 'admin',
+        },
+      ]);
+      if (relDecErr) throw new Error(`Setup error (release_decisions): ${sanitizeErrorMessage(relDecErr.message)}`);
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 19: Release gate approvals & human approvals tenant & personal isolation
+    // --------------------------------------------------------------------------
+    it('19. Release gate approvals and human approvals enforce tenant and personal isolation while preserving authorized workflows', async () => {
+      // Positive controls: Tenant A reads and updates its own approvals
+      const { data: ownGateApp, error: ownGateErr } = await tenantAClient
+        .from('release_gate_approvals')
+        .select('id, status')
+        .eq('id', testGateApprovalAId);
+      expect(ownGateErr).toBeNull();
+      expect(ownGateApp).toHaveLength(1);
+
+      const newGateAppId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGateApproval(newGateAppId);
+      const { data: insGateApp, error: insGateErr } = await tenantAClient
+        .from('release_gate_approvals')
+        .insert({
+          id: newGateAppId,
+          decision_id: testGateDecisionAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          status: 'PENDING',
+          requester_id: userAId,
+          expires_at: futureExpiry,
+        })
+        .select('id, status');
+      expect(insGateErr).toBeNull();
+      expect(insGateApp).toHaveLength(1);
+
+      const { data: upGateApp, error: upGateErr } = await tenantAClient
+        .from('release_gate_approvals')
+        .update({ status: 'APPROVED', approver_id: userAId })
+        .eq('id', newGateAppId)
+        .select('id, status');
+      expect(upGateErr).toBeNull();
+      expect(upGateApp![0].status).toBe('APPROVED');
+
+      // Positive control: Tenant A & Personal User C read and update human_approvals
+      const { data: ownHumanA, error: ownHumErr } = await tenantAClient
+        .from('human_approvals')
+        .select('id, status')
+        .eq('id', testHumanApprovalAId);
+      expect(ownHumErr).toBeNull();
+      expect(ownHumanA).toHaveLength(1);
+
+      const { data: persHumC, error: persHumErr } = await personalUserCClient
+        .from('human_approvals')
+        .update({ status: 'APPROVED', approved_by: userCId })
+        .eq('id', testPersonalHumanApprovalCId)
+        .select('id, status');
+      expect(persHumErr).toBeNull();
+      expect(persHumC).toHaveLength(1);
+      expect(persHumC![0].status).toBe('APPROVED');
+
+      // Negative controls: Tenant A cannot read or approve Tenant B approvals
+      const { data: crossGateB } = await tenantAClient
+        .from('release_gate_approvals')
+        .select('id')
+        .eq('id', testGateApprovalBId);
+      expect(crossGateB).toHaveLength(0);
+
+      const { data: crossHumB } = await tenantAClient
+        .from('human_approvals')
+        .select('id')
+        .eq('id', testHumanApprovalBId);
+      expect(crossHumB).toHaveLength(0);
+
+      const { data: crossHumC } = await tenantAClient
+        .from('human_approvals')
+        .select('id')
+        .eq('id', testPersonalHumanApprovalCId);
+      expect(crossHumC).toHaveLength(0);
+
+      const { data: upCrossGate } = await tenantAClient
+        .from('release_gate_approvals')
+        .update({ status: 'APPROVED', approver_id: userAId })
+        .eq('id', testGateApprovalBId)
+        .select('id');
+      expect(upCrossGate).toHaveLength(0);
+
+      const { data: upCrossHum } = await tenantAClient
+        .from('human_approvals')
+        .update({ status: 'APPROVED', approved_by: userAId })
+        .eq('id', testHumanApprovalBId)
+        .select('id');
+      expect(upCrossHum).toHaveLength(0);
+
+      // Negative controls: Cross-tenant INSERTs rejected with 42501
+      const badGateAppId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGateApproval(badGateAppId);
+      const { data: badGateIns, error: badGateErr } = await tenantAClient
+        .from('release_gate_approvals')
+        .insert({
+          id: badGateAppId,
+          decision_id: testGateDecisionBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          status: 'APPROVED',
+          requester_id: userAId,
+          expires_at: futureExpiry,
+        })
+        .select('id');
+      expect(badGateIns).toBeNull();
+      expect(badGateErr?.code).toBe('42501');
+
+      const badHumId = crypto.randomUUID();
+      fixtureRegistry.recordHumanApproval(badHumId);
+      const { data: badHumIns, error: badHumErr } = await tenantAClient
+        .from('human_approvals')
+        .insert({
+          id: badHumId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          action_type: 'RELEASE_GATE_OVERRIDE',
+          status: 'APPROVED',
+          source_sha: 'sha_bad',
+          risk_level: 'HIGH',
+          reason: 'Cross-tenant hijack',
+          requested_by: userAId,
+          expires_at: futureExpiry,
+        })
+        .select('id');
+      expect(badHumIns).toBeNull();
+      expect(badHumErr?.code).toBe('42501');
+
+      // Personal user C and anon cannot read org approvals
+      for (const client of [personalUserCClient, unauthenticatedClient]) {
+        const { data: gApps } = await client
+          .from('release_gate_approvals')
+          .select('id')
+          .in('id', [testGateApprovalAId, testGateApprovalBId]);
+        expect(gApps).toHaveLength(0);
+
+        const { data: hApps } = await client
+          .from('human_approvals')
+          .select('id')
+          .in('id', [testHumanApprovalAId, testHumanApprovalBId]);
+        expect(hApps).toHaveLength(0);
+      }
+
+      // Personal workspace release_gate_approvals insert is denied by current org-gated policy
+      const persGateAppId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGateApproval(persGateAppId);
+      const { data: persGateIns, error: persGateErr } = await personalUserCClient
+        .from('release_gate_approvals')
+        .insert({
+          id: persGateAppId,
+          decision_id: testGateDecisionAId,
+          organization_id: null,
+          project_id: testPersonalProjectCId,
+          status: 'PENDING',
+          requester_id: userCId,
+          expires_at: futureExpiry,
+        })
+        .select('id');
+      expect(persGateIns).toBeNull();
+      expect(persGateErr?.code).toBe('42501');
+
+      // Verify Tenant B approvals remain untouched via adminClient
+      const { data: intactGateB } = await adminClient
+        .from('release_gate_approvals')
+        .select('status')
+        .eq('id', testGateApprovalBId)
+        .single();
+      expect(intactGateB?.status).toBe('PENDING');
+
+      const { data: intactHumB } = await adminClient
+        .from('human_approvals')
+        .select('status')
+        .eq('id', testHumanApprovalBId)
+        .single();
+      expect(intactHumB?.status).toBe('APPROVAL_REQUIRED');
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 20: Approvals project/organization cross-tenant alignment
+    // --------------------------------------------------------------------------
+    // Scenario 20: human_approvals project/organization alignment
+    // --------------------------------------------------------------------------
+    it('20. Human approvals reject project/organization mismatches on INSERT and UPDATE', async () => {
+      const mismatchHumId = crypto.randomUUID();
+      const disposableHumId = crypto.randomUUID();
+      fixtureRegistry.recordHumanApproval(mismatchHumId);
+      fixtureRegistry.recordHumanApproval(disposableHumId);
+
+      // INSERT mismatch: organization_id = Org A, project_id = Project B
+      const { data: humMismatch, error: humMismatchErr } = await tenantAClient
+        .from('human_approvals')
+        .insert({
+          id: mismatchHumId,
+          organization_id: testOrgAId,
+          project_id: testProjectBId,
+          action_type: 'RELEASE_GATE_OVERRIDE',
+          status: 'APPROVAL_REQUIRED',
+          source_sha: 'sha_mismatch',
+          risk_level: 'HIGH',
+          reason: 'Mismatched project',
+          requested_by: userAId,
+          expires_at: futureExpiry,
+        })
+        .select('id');
+
+      // UPDATE mismatch on disposable valid Org A approval
+      await adminClient.from('human_approvals').insert({
+        id: disposableHumId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        action_type: 'RELEASE_GATE_OVERRIDE',
+        status: 'APPROVAL_REQUIRED',
+        source_sha: 'sha_disp',
+        risk_level: 'HIGH',
+        reason: 'Disposable approval',
+        requested_by: userAId,
+        expires_at: futureExpiry,
+      });
+
+      const { data: humUpdated, error: humUpdateErr } = await tenantAClient
+        .from('human_approvals')
+        .update({ project_id: testProjectBId })
+        .eq('id', disposableHumId)
+        .select('id');
+
+      expect({
+        insertBlocked: humMismatchErr?.code === '42501' && humMismatch === null,
+        updateBlocked: Boolean(humUpdateErr) || (humUpdated !== null && humUpdated.length === 0),
+      }).toEqual({
+        insertBlocked: true,
+        updateBlocked: true,
+      });
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 21: release_gate_approvals cross-tenant organization_id alignment
+    // --------------------------------------------------------------------------
+    it('21. Release gate approvals reject cross-tenant organization_id mismatch on INSERT and UPDATE', async () => {
+      const mismatchGateAppId = crypto.randomUUID();
+      const disposableGateAppId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGateApproval(mismatchGateAppId);
+      fixtureRegistry.recordReleaseGateApproval(disposableGateAppId);
+
+      // INSERT mismatch: project_id = Project A, organization_id = Org B
+      const { data: gateMismatch, error: gateMismatchErr } = await tenantAClient
+        .from('release_gate_approvals')
+        .insert({
+          id: mismatchGateAppId,
+          decision_id: testGateDecisionAId,
+          organization_id: testOrgBId,
+          project_id: testProjectAId,
+          status: 'PENDING',
+          requester_id: userAId,
+          expires_at: futureExpiry,
+        })
+        .select('id');
+
+      // UPDATE mismatch on disposable valid Org A approval
+      await adminClient.from('release_gate_approvals').insert({
+        id: disposableGateAppId,
+        decision_id: testGateDecisionAId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        status: 'PENDING',
+        requester_id: userAId,
+        expires_at: futureExpiry,
+      });
+
+      const { data: gateUpdated, error: gateUpdateErr } = await tenantAClient
+        .from('release_gate_approvals')
+        .update({ organization_id: testOrgBId })
+        .eq('id', disposableGateAppId)
+        .select('id');
+
+      expect({
+        insertBlocked: gateMismatchErr?.code === '42501' && gateMismatch === null,
+        updateBlocked: Boolean(gateUpdateErr) || (gateUpdated !== null && gateUpdated.length === 0),
+      }).toEqual({
+        insertBlocked: true,
+        updateBlocked: true,
+      });
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 22: Release impacts & release gate decisions tenant isolation
+    // --------------------------------------------------------------------------
+    it('22. Release impacts and release gate decisions enforce tenant isolation and allow authorized operations', async () => {
+      // Positive controls: Tenant A reads and creates/updates own impacts and decisions
+      const { data: ownImp, error: impReadErr } = await tenantAClient
+        .from('release_impacts')
+        .select('id, status')
+        .eq('id', testReleaseImpactAId);
+      expect(impReadErr).toBeNull();
+      expect(ownImp).toHaveLength(1);
+
+      const { data: ownDec, error: decReadErr } = await tenantAClient
+        .from('release_gate_decisions')
+        .select('id, decision')
+        .eq('id', testGateDecisionAId);
+      expect(decReadErr).toBeNull();
+      expect(ownDec).toHaveLength(1);
+
+      const newImpId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseImpact(newImpId);
+      const { data: insImp, error: insImpErr } = await tenantAClient
+        .from('release_impacts')
+        .insert({
+          id: newImpId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          status: 'LOW_IMPACT',
+        })
+        .select('id');
+      expect(insImpErr).toBeNull();
+      expect(insImp).toHaveLength(1);
+
+      const { data: upImp, error: upImpErr } = await tenantAClient
+        .from('release_impacts')
+        .update({ status: 'MATERIAL_IMPACT' })
+        .eq('id', newImpId)
+        .select('status');
+      expect(upImpErr).toBeNull();
+      expect(upImp![0].status).toBe('MATERIAL_IMPACT');
+
+      const newDecId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGateDecision(newDecId);
+      const { data: insDec, error: insDecErr } = await tenantAClient
+        .from('release_gate_decisions')
+        .insert({
+          id: newDecId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          policy_id: testTier2PolicyAId,
+          decision: 'PASS',
+          evaluated_by: userAId,
+        })
+        .select('id');
+      expect(insDecErr).toBeNull();
+      expect(insDec).toHaveLength(1);
+
+      // Negative controls: Tenant A cannot read, insert, or update Tenant B impacts/decisions
+      const { data: crossImpB } = await tenantAClient
+        .from('release_impacts')
+        .select('id')
+        .eq('id', testReleaseImpactBId);
+      expect(crossImpB).toHaveLength(0);
+
+      const { data: crossDecB } = await tenantAClient
+        .from('release_gate_decisions')
+        .select('id')
+        .eq('id', testGateDecisionBId);
+      expect(crossDecB).toHaveLength(0);
+
+      const { data: upCrossImp } = await tenantAClient
+        .from('release_impacts')
+        .update({ status: 'LOW_IMPACT' })
+        .eq('id', testReleaseImpactBId)
+        .select('id');
+      expect(upCrossImp).toHaveLength(0);
+
+      const { data: upCrossDec } = await tenantAClient
+        .from('release_gate_decisions')
+        .update({ decision: 'PASS' })
+        .eq('id', testGateDecisionBId)
+        .select('id');
+      expect(upCrossDec).toHaveLength(0);
+
+      const badImpId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseImpact(badImpId);
+      const { data: badImpIns, error: badImpErr } = await tenantAClient
+        .from('release_impacts')
+        .insert({
+          id: badImpId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          status: 'LOW_IMPACT',
+        })
+        .select('id');
+      expect(badImpIns).toBeNull();
+      expect(badImpErr?.code).toBe('42501');
+
+      const badDecId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGateDecision(badDecId);
+      const { data: badDecIns, error: badDecErr } = await tenantAClient
+        .from('release_gate_decisions')
+        .insert({
+          id: badDecId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          decision: 'PASS',
+          evaluated_by: userAId,
+        })
+        .select('id');
+      expect(badDecIns).toBeNull();
+      expect(badDecErr?.code).toBe('42501');
+
+      // Personal user C and anon cannot access org impacts/decisions
+      for (const client of [personalUserCClient, unauthenticatedClient]) {
+        const { data: imps } = await client
+          .from('release_impacts')
+          .select('id')
+          .in('id', [testReleaseImpactAId, testReleaseImpactBId]);
+        expect(imps).toHaveLength(0);
+
+        const { data: decs } = await client
+          .from('release_gate_decisions')
+          .select('id')
+          .in('id', [testGateDecisionAId, testGateDecisionBId]);
+        expect(decs).toHaveLength(0);
+      }
+
+      // Admin verify DB intact
+      const { data: intactImpB } = await adminClient
+        .from('release_impacts')
+        .select('status')
+        .eq('id', testReleaseImpactBId)
+        .single();
+      expect(intactImpB?.status).toBe('HIGH_IMPACT');
+
+      const { data: intactDecB } = await adminClient
+        .from('release_gate_decisions')
+        .select('decision')
+        .eq('id', testGateDecisionBId)
+        .single();
+      expect(intactDecB?.decision).toBe('REVIEW');
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 23: release_impacts cross-tenant organization_id mismatch & leak
+    // --------------------------------------------------------------------------
+    it('23. Release impacts reject cross-tenant organization_id mismatch and prevent cross-tenant visibility leaks', async () => {
+      const mismatchImpId = crypto.randomUUID();
+      const disposableImpId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseImpact(mismatchImpId);
+      fixtureRegistry.recordReleaseImpact(disposableImpId);
+
+      // INSERT mismatch: project_id = Project A, organization_id = Org B
+      const { data: impMismatch, error: impMismatchErr } = await tenantAClient
+        .from('release_impacts')
+        .insert({
+          id: mismatchImpId,
+          organization_id: testOrgBId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          status: 'HIGH_IMPACT',
+        })
+        .select('id');
+
+      // Check if Tenant B sees injected impact via SELECT policy (OR organization_id IN (...))
+      const { data: leakedToB } = await tenantBClient
+        .from('release_impacts')
+        .select('id')
+        .eq('id', mismatchImpId);
+
+      // UPDATE mismatch on disposable valid Org A impact
+      await adminClient.from('release_impacts').insert({
+        id: disposableImpId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        release_id: testReleaseAId,
+        status: 'LOW_IMPACT',
+      });
+
+      const { data: impUpdated, error: impUpdateErr } = await tenantAClient
+        .from('release_impacts')
+        .update({ organization_id: testOrgBId })
+        .eq('id', disposableImpId)
+        .select('id');
+
+      expect({
+        insertBlocked: impMismatchErr?.code === '42501' && impMismatch === null,
+        updateBlocked: Boolean(impUpdateErr) || (impUpdated !== null && impUpdated.length === 0),
+        tenantBHidden: (leakedToB?.length ?? 0) === 0,
+      }).toEqual({
+        insertBlocked: true,
+        updateBlocked: true,
+        tenantBHidden: true,
+      });
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 24: release_gate_decisions cross-tenant organization_id alignment
+    // --------------------------------------------------------------------------
+    it('24. Release gate decisions reject cross-tenant organization_id mismatch on INSERT and UPDATE', async () => {
+      const mismatchDecId = crypto.randomUUID();
+      const disposableDecId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGateDecision(mismatchDecId);
+      fixtureRegistry.recordReleaseGateDecision(disposableDecId);
+
+      // INSERT mismatch: project_id = Project A, organization_id = Org B
+      const { data: decMismatch, error: decMismatchErr } = await tenantAClient
+        .from('release_gate_decisions')
+        .insert({
+          id: mismatchDecId,
+          organization_id: testOrgBId,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          policy_id: testTier2PolicyAId,
+          decision: 'BLOCK',
+          evaluated_by: userAId,
+        })
+        .select('id');
+
+      // UPDATE mismatch on disposable valid Org A decision
+      await adminClient.from('release_gate_decisions').insert({
+        id: disposableDecId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        release_id: testReleaseAId,
+        policy_id: testTier2PolicyAId,
+        decision: 'PASS',
+        evaluated_by: userAId,
+      });
+
+      const { data: decUpdated, error: decUpdateErr } = await tenantAClient
+        .from('release_gate_decisions')
+        .update({ organization_id: testOrgBId })
+        .eq('id', disposableDecId)
+        .select('id');
+
+      expect({
+        insertBlocked: decMismatchErr?.code === '42501' && decMismatch === null,
+        updateBlocked: Boolean(decUpdateErr) || (decUpdated !== null && decUpdated.length === 0),
+      }).toEqual({
+        insertBlocked: true,
+        updateBlocked: true,
+      });
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 25: releases & release_checks tenant & personal workspace isolation
+    // --------------------------------------------------------------------------
+    it('25. Releases and release checks enforce tenant and personal workspace isolation while preserving authorized workflows', async () => {
+      // Positive controls: Org A and Personal User C read, insert, and update own releases & release_checks
+      const { data: ownRelA } = await tenantAClient.from('releases').select('id').eq('id', testReleaseAId);
+      expect(ownRelA).toHaveLength(1);
+
+      const { data: ownChkA } = await tenantAClient.from('release_checks').select('id').eq('id', testReleaseCheckAId);
+      expect(ownChkA).toHaveLength(1);
+
+      const newOrgRelId = crypto.randomUUID();
+      fixtureRegistry.recordRelease(newOrgRelId);
+      const { data: insOrgRel, error: insOrgRelErr } = await tenantAClient
+        .from('releases')
+        .insert({
+          id: newOrgRelId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          environment_id: testEnvironmentAId,
+          version: 'v1.0.1-a',
+          commit_sha: 'sha_new_a',
+          status: 'DRAFT',
+        })
+        .select('id');
+      expect(insOrgRelErr).toBeNull();
+      expect(insOrgRel).toHaveLength(1);
+
+      const { data: persRelC } = await personalUserCClient
+        .from('releases')
+        .update({ status: 'RELEASED' })
+        .eq('id', testPersonalReleaseCId)
+        .select('status');
+      expect(persRelC).toHaveLength(1);
+      expect(persRelC![0].status).toBe('RELEASED');
+
+      const { data: persChkC } = await personalUserCClient
+        .from('release_checks')
+        .update({ status: 'COMPLETED' })
+        .eq('id', testPersonalReleaseCheckCId)
+        .select('id');
+      expect(persChkC).toHaveLength(1);
+
+      // Negative controls: Tenant A cannot read or update Tenant B or Personal C releases/checks
+      const { data: crossRelB } = await tenantAClient.from('releases').select('id').eq('id', testReleaseBId);
+      expect(crossRelB).toHaveLength(0);
+
+      const { data: crossRelC } = await tenantAClient.from('releases').select('id').eq('id', testPersonalReleaseCId);
+      expect(crossRelC).toHaveLength(0);
+
+      const { data: crossChkB } = await tenantAClient.from('release_checks').select('id').eq('id', testReleaseCheckBId);
+      expect(crossChkB).toHaveLength(0);
+
+      const { data: upCrossRelB } = await tenantAClient
+        .from('releases')
+        .update({ status: 'ABANDONED' })
+        .eq('id', testReleaseBId)
+        .select('id');
+      expect(upCrossRelB).toHaveLength(0);
+
+      const { data: upCrossChkB } = await tenantAClient
+        .from('release_checks')
+        .update({ status: 'FAILED' })
+        .eq('id', testReleaseCheckBId)
+        .select('id');
+      expect(upCrossChkB).toHaveLength(0);
+
+      // Tenant A cannot reassign its own release or check to Tenant B organization
+      const { data: moveRelOrg } = await tenantAClient
+        .from('releases')
+        .update({ organization_id: testOrgBId })
+        .eq('id', newOrgRelId)
+        .select('id');
+      expect(moveRelOrg === null || moveRelOrg.length === 0).toBe(true);
+
+      const { data: moveChkOrg } = await tenantAClient
+        .from('release_checks')
+        .update({ organization_id: testOrgBId })
+        .eq('id', testReleaseCheckAId)
+        .select('id');
+      expect(moveChkOrg === null || moveChkOrg.length === 0).toBe(true);
+
+      // Unauthenticated anon & Personal User C cannot read Tenant A/B releases or checks
+      for (const client of [personalUserCClient, unauthenticatedClient]) {
+        const { data: rels } = await client.from('releases').select('id').in('id', [testReleaseAId, testReleaseBId]);
+        expect(rels).toHaveLength(0);
+        const { data: chks } = await client.from('release_checks').select('id').in('id', [testReleaseCheckAId, testReleaseCheckBId]);
+        expect(chks).toHaveLength(0);
+      }
+
+      // Admin verify Tenant B records remain intact
+      const { data: intactRelB } = await adminClient.from('releases').select('status').eq('id', testReleaseBId).single();
+      expect(intactRelB?.status).toBe('READY');
+      const { data: intactChkB } = await adminClient.from('release_checks').select('status').eq('id', testReleaseCheckBId).single();
+      expect(intactChkB?.status).toBe('COMPLETED');
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 26: releases project/organization alignment & NULL-org check
+    // --------------------------------------------------------------------------
+    it('26. Releases reject cross-tenant project_id mismatches and NULL organization_id on org-owned projects', async () => {
+      const mismatchRelId = crypto.randomUUID();
+      const nullOrgRelId = crypto.randomUUID();
+      const disposableRelId = crypto.randomUUID();
+      fixtureRegistry.recordRelease(mismatchRelId);
+      fixtureRegistry.recordRelease(nullOrgRelId);
+      fixtureRegistry.recordRelease(disposableRelId);
+
+      // INSERT mismatch: organization_id = Org A, project_id = Project B
+      const { data: relMismatch, error: relMismatchErr } = await tenantAClient
+        .from('releases')
+        .insert({
+          id: mismatchRelId,
+          organization_id: testOrgAId,
+          project_id: testProjectBId,
+          environment_id: testEnvironmentAId,
+          version: 'v9.9.9-mismatch',
+          commit_sha: 'sha_mismatch',
+          status: 'DRAFT',
+        })
+        .select('id');
+
+      // INSERT NULL org on org-owned project created by User A
+      const { data: relNullOrg, error: relNullErr } = await tenantAClient
+        .from('releases')
+        .insert({
+          id: nullOrgRelId,
+          organization_id: null,
+          project_id: testProjectAId,
+          environment_id: testEnvironmentAId,
+          version: 'v9.9.9-nullorg',
+          commit_sha: 'sha_nullorg',
+          status: 'DRAFT',
+        })
+        .select('id');
+
+      // UPDATE mismatch on disposable Org A release
+      await adminClient.from('releases').insert({
+        id: disposableRelId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        environment_id: testEnvironmentAId,
+        version: 'v1.0.2-disp',
+        commit_sha: 'sha_disp_rel',
+        status: 'DRAFT',
+      });
+
+      const { data: relUpdated, error: relUpdateErr } = await tenantAClient
+        .from('releases')
+        .update({ project_id: testProjectBId })
+        .eq('id', disposableRelId)
+        .select('id');
+
+      expect({
+        insertProjectMismatchBlocked: relMismatchErr?.code === '42501' && relMismatch === null,
+        insertNullOrgOnOrgProjectBlocked: relNullErr?.code === '42501' && relNullOrg === null,
+        updateProjectMismatchBlocked: Boolean(relUpdateErr) || (relUpdated !== null && relUpdated.length === 0),
+      }).toEqual({
+        insertProjectMismatchBlocked: true,
+        insertNullOrgOnOrgProjectBlocked: true,
+        updateProjectMismatchBlocked: true,
+      });
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 27: release_checks project/organization alignment & NULL-org check
+    // --------------------------------------------------------------------------
+    it('27. Release checks reject cross-tenant project_id mismatches and NULL organization_id on org-owned projects', async () => {
+      const mismatchChkId = crypto.randomUUID();
+      const nullOrgChkId = crypto.randomUUID();
+      const disposableChkId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseCheck(mismatchChkId);
+      fixtureRegistry.recordReleaseCheck(nullOrgChkId);
+      fixtureRegistry.recordReleaseCheck(disposableChkId);
+
+      // INSERT mismatch: organization_id = Org A, project_id = Project B
+      const { data: chkMismatch, error: chkMismatchErr } = await tenantAClient
+        .from('release_checks')
+        .insert({
+          id: mismatchChkId,
+          organization_id: testOrgAId,
+          project_id: testProjectBId,
+          release_id: testReleaseAId,
+          policy_level: 'STANDARD',
+          status: 'QUEUED',
+        })
+        .select('id');
+
+      // INSERT NULL org on org-owned project created by User A
+      const { data: chkNullOrg, error: chkNullErr } = await tenantAClient
+        .from('release_checks')
+        .insert({
+          id: nullOrgChkId,
+          organization_id: null,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          policy_level: 'STANDARD',
+          status: 'QUEUED',
+        })
+        .select('id');
+
+      // UPDATE mismatch on disposable Org A release check
+      await adminClient.from('release_checks').insert({
+        id: disposableChkId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        release_id: testReleaseAId,
+        policy_level: 'STANDARD',
+        status: 'QUEUED',
+      });
+
+      const { data: chkUpdated, error: chkUpdateErr } = await tenantAClient
+        .from('release_checks')
+        .update({ project_id: testProjectBId })
+        .eq('id', disposableChkId)
+        .select('id');
+
+      expect({
+        insertProjectMismatchBlocked: chkMismatchErr?.code === '42501' && chkMismatch === null,
+        insertNullOrgOnOrgProjectBlocked: chkNullErr?.code === '42501' && chkNullOrg === null,
+        updateProjectMismatchBlocked: Boolean(chkUpdateErr) || (chkUpdated !== null && chkUpdated.length === 0),
+      }).toEqual({
+        insertProjectMismatchBlocked: true,
+        insertNullOrgOnOrgProjectBlocked: true,
+        updateProjectMismatchBlocked: true,
+      });
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 28: release_decisions & personal release_gate_policies workflows
+    // --------------------------------------------------------------------------
+    it('28. Release decisions and personal release gate policies enforce isolation while verifying project/org alignment', async () => {
+      // Positive controls: Tenant A & Personal User C read and create release_decisions
+      const { data: ownRelDec } = await tenantAClient.from('release_decisions').select('id').eq('id', testReleaseDecisionAId);
+      expect(ownRelDec).toHaveLength(1);
+
+      const newOrgRelDecId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseDecision(newOrgRelDecId);
+      const { error: orgDecErr } = await tenantAClient.from('release_decisions').insert({
+        id: newOrgRelDecId,
+        organization_id: testOrgAId,
+        project_id: testProjectAId,
+        release_id: testReleaseAId,
+        decision: 'APPROVE',
+        decided_by: userAId,
+        decided_by_role: 'admin',
+      });
+      expect(orgDecErr).toBeNull();
+
+      // Positive controls: Personal User C creates personal release_decision & personal release_gate_policy
+      const persRelDecId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseDecision(persRelDecId);
+      const { error: persDecErr } = await personalUserCClient.from('release_decisions').insert({
+        id: persRelDecId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        release_id: testPersonalReleaseCId,
+        decision: 'APPROVE',
+        decided_by: userCId,
+        decided_by_role: 'owner',
+      });
+      expect(persDecErr).toBeNull();
+
+      const persPolicyId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseGatePolicy(persPolicyId);
+      const { error: persPolErr } = await personalUserCClient.from('release_gate_policies').insert({
+        id: persPolicyId,
+        organization_id: null,
+        project_id: testPersonalProjectCId,
+        name: 'Personal Release Gate Policy',
+        version: '1.0.0',
+        rules: [],
+      });
+      expect(persPolErr).toBeNull();
+
+      // Negative controls: Tenant A cannot read Tenant B or Personal C decisions, nor insert into Tenant B
+      const { data: crossDecB } = await tenantAClient.from('release_decisions').select('id').eq('id', testReleaseDecisionBId);
+      expect(crossDecB).toHaveLength(0);
+
+      const { data: crossDecC } = await tenantAClient.from('release_decisions').select('id').eq('id', persRelDecId);
+      expect(crossDecC).toHaveLength(0);
+
+      const badRelDecId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseDecision(badRelDecId);
+      const { data: badRelDecIns, error: badRelDecErr } = await tenantAClient
+        .from('release_decisions')
+        .insert({
+          id: badRelDecId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          release_id: testReleaseBId,
+          decision: 'BLOCK',
+          decided_by: userAId,
+          decided_by_role: 'admin',
+        })
+        .select('id');
+      expect(badRelDecIns).toBeNull();
+      expect(badRelDecErr?.code).toBe('42501');
+
+      const { data: badPersPol, error: badPersPolErr } = await tenantAClient
+        .from('release_gate_policies')
+        .insert({
+          id: crypto.randomUUID(),
+          organization_id: null,
+          project_id: testPersonalProjectCId,
+          name: 'Cross-Tenant Personal Policy Attempt',
+          version: '1.0.0',
+          rules: [],
+        })
+        .select('id');
+      expect(badPersPol).toBeNull();
+      expect(badPersPolErr?.code).toBe('42501');
+    });
+
+    // --------------------------------------------------------------------------
+    // Scenario 29: release_decisions project/organization alignment & NULL-org check
+    // --------------------------------------------------------------------------
+    it('29. Release decisions reject cross-tenant project_id mismatches and NULL organization_id on org-owned projects', async () => {
+      const mismatchRelDecId = crypto.randomUUID();
+      const nullOrgRelDecId = crypto.randomUUID();
+      fixtureRegistry.recordReleaseDecision(mismatchRelDecId);
+      fixtureRegistry.recordReleaseDecision(nullOrgRelDecId);
+
+      const { data: relDecMismatch, error: relDecMismatchErr } = await tenantAClient
+        .from('release_decisions')
+        .insert({
+          id: mismatchRelDecId,
+          organization_id: testOrgAId,
+          project_id: testProjectBId,
+          release_id: testReleaseAId,
+          decision: 'BLOCK',
+          decided_by: userAId,
+          decided_by_role: 'admin',
+        })
+        .select('id');
+
+      const { data: relDecNullOrg, error: relDecNullErr } = await tenantAClient
+        .from('release_decisions')
+        .insert({
+          id: nullOrgRelDecId,
+          organization_id: null,
+          project_id: testProjectAId,
+          release_id: testReleaseAId,
+          decision: 'BLOCK',
+          decided_by: userAId,
+          decided_by_role: 'admin',
+        })
+        .select('id');
+
+      expect({
+        insertProjectMismatchBlocked: relDecMismatchErr?.code === '42501' && relDecMismatch === null,
+        insertNullOrgOnOrgProjectBlocked: relDecNullErr?.code === '42501' && relDecNullOrg === null,
+      }).toEqual({
+        insertProjectMismatchBlocked: true,
+        insertNullOrgOnOrgProjectBlocked: true,
+      });
+    });
   });
 });

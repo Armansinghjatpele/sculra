@@ -708,6 +708,17 @@ export class TestFixtureRegistry {
   private releaseGatePolicies: string[] = [];
   private deployments: string[] = [];
   private environments: string[] = [];
+  private releases: string[] = [];
+  private releaseChecks: string[] = [];
+  private releaseDecisions: string[] = [];
+  private releaseGateDecisions: string[] = [];
+  private releaseGateApprovals: string[] = [];
+  private releaseImpacts: string[] = [];
+  private humanApprovals: string[] = [];
+  private credentialRecords: string[] = [];
+  private credentialSecrets: string[] = [];
+  private credentialRotations: string[] = [];
+  private credentialAccessLogs: string[] = [];
 
   recordOrg(id: string) {
     this.organizations.push(id);
@@ -749,6 +760,74 @@ export class TestFixtureRegistry {
     this.environments.push(id);
   }
 
+  recordRelease(id: string) {
+    this.releases.push(id);
+  }
+
+  recordReleaseCheck(id: string) {
+    this.releaseChecks.push(id);
+  }
+
+  recordReleaseDecision(id: string) {
+    this.releaseDecisions.push(id);
+  }
+
+  recordReleaseGateDecision(id: string) {
+    this.releaseGateDecisions.push(id);
+  }
+
+  recordReleaseGateApproval(id: string) {
+    this.releaseGateApprovals.push(id);
+  }
+
+  recordReleaseImpact(id: string) {
+    this.releaseImpacts.push(id);
+  }
+
+  recordHumanApproval(id: string) {
+    this.humanApprovals.push(id);
+  }
+
+  recordCredentialRecord(id: string) {
+    this.credentialRecords.push(id);
+  }
+
+  recordCredentialSecret(id: string) {
+    this.credentialSecrets.push(id);
+  }
+
+  recordCredentialRotation(id: string) {
+    this.credentialRotations.push(id);
+  }
+
+  recordCredentialAccessLog(id: string) {
+    this.credentialAccessLogs.push(id);
+  }
+
+  private getOrderedTableSpecs(): { ids: string[]; table: string; label: string; column: string }[] {
+    return [
+      { ids: this.preferences, table: 'notification_preferences', label: 'Notification preferences', column: 'project_id' },
+      { ids: this.incidents, table: 'notification_incidents', label: 'Notification incidents', column: 'id' },
+      { ids: this.issues, table: 'issues', label: 'Issues', column: 'id' },
+      { ids: this.humanApprovals, table: 'human_approvals', label: 'Human approvals', column: 'id' },
+      { ids: this.releaseGateApprovals, table: 'release_gate_approvals', label: 'Release gate approvals', column: 'id' },
+      { ids: this.releaseImpacts, table: 'release_impacts', label: 'Release impacts', column: 'id' },
+      { ids: this.releaseChecks, table: 'release_checks', label: 'Release checks', column: 'id' },
+      { ids: this.releaseDecisions, table: 'release_decisions', label: 'Release decisions', column: 'id' },
+      { ids: this.releaseGateDecisions, table: 'release_gate_decisions', label: 'Release gate decisions', column: 'id' },
+      { ids: this.releaseGatePolicies, table: 'release_gate_policies', label: 'Release gate policies', column: 'id' },
+      { ids: this.releases, table: 'releases', label: 'Releases', column: 'id' },
+      { ids: this.deployments, table: 'deployments', label: 'Deployments', column: 'id' },
+      { ids: this.environments, table: 'project_environments', label: 'Project environments', column: 'id' },
+      { ids: this.credentialAccessLogs, table: 'credential_access_logs', label: 'Credential access logs', column: 'id' },
+      { ids: this.credentialRotations, table: 'credential_rotations', label: 'Credential rotations', column: 'id' },
+      { ids: this.credentialSecrets, table: 'credential_secrets', label: 'Credential secrets', column: 'id' },
+      { ids: this.credentialRecords, table: 'credential_records', label: 'Credential records', column: 'id' },
+      { ids: this.testRuns, table: 'test_runs', label: 'Test runs', column: 'id' },
+      { ids: this.projects, table: 'projects', label: 'Projects', column: 'id' },
+    ];
+  }
+
   /**
    * Cleans up all recorded fixtures in reverse dependency order.
    * Reports errors for any failed delete query.
@@ -756,111 +835,20 @@ export class TestFixtureRegistry {
   async cleanup(adminClient: SupabaseClient): Promise<{ success: boolean; errors: string[] }> {
     const errors: string[] = [];
 
-    // 1. Delete notification preferences
-    if (this.preferences.length > 0) {
+    for (const spec of this.getOrderedTableSpecs()) {
+      if (spec.ids.length === 0) continue;
       try {
         const { error } = await adminClient
-          .from('notification_preferences')
+          .from(spec.table)
           .delete()
-          .in('project_id', this.preferences);
-        if (error) errors.push(`Notification preferences deletion failed: ${sanitizeErrorMessage(error.message)}`);
+          .in(spec.column, spec.ids);
+        if (error) errors.push(`${spec.label} deletion failed: ${sanitizeErrorMessage(error.message)}`);
       } catch (e: any) {
-        errors.push(`Notification preferences deletion exception: ${sanitizeErrorMessage(e?.message)}`);
+        errors.push(`${spec.label} deletion exception: ${sanitizeErrorMessage(e?.message)}`);
       }
     }
 
-    // 2. Delete notification incidents
-    if (this.incidents.length > 0) {
-      try {
-        const { error } = await adminClient
-          .from('notification_incidents')
-          .delete()
-          .in('id', this.incidents);
-        if (error) errors.push(`Notification incidents deletion failed: ${sanitizeErrorMessage(error.message)}`);
-      } catch (e: any) {
-        errors.push(`Notification incidents deletion exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 3. Delete issues
-    if (this.issues.length > 0) {
-      try {
-        const { error } = await adminClient
-          .from('issues')
-          .delete()
-          .in('id', this.issues);
-        if (error) errors.push(`Issues deletion failed: ${sanitizeErrorMessage(error.message)}`);
-      } catch (e: any) {
-        errors.push(`Issues deletion exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 3a. Delete release gate policies
-    if (this.releaseGatePolicies.length > 0) {
-      try {
-        const { error } = await adminClient
-          .from('release_gate_policies')
-          .delete()
-          .in('id', this.releaseGatePolicies);
-        if (error) errors.push(`Release gate policies deletion failed: ${sanitizeErrorMessage(error.message)}`);
-      } catch (e: any) {
-        errors.push(`Release gate policies deletion exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 3b. Delete deployments
-    if (this.deployments.length > 0) {
-      try {
-        const { error } = await adminClient
-          .from('deployments')
-          .delete()
-          .in('id', this.deployments);
-        if (error) errors.push(`Deployments deletion failed: ${sanitizeErrorMessage(error.message)}`);
-      } catch (e: any) {
-        errors.push(`Deployments deletion exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 3c. Delete environments
-    if (this.environments.length > 0) {
-      try {
-        const { error } = await adminClient
-          .from('project_environments')
-          .delete()
-          .in('id', this.environments);
-        if (error) errors.push(`Project environments deletion failed: ${sanitizeErrorMessage(error.message)}`);
-      } catch (e: any) {
-        errors.push(`Project environments deletion exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 4. Delete test runs
-    if (this.testRuns.length > 0) {
-      try {
-        const { error } = await adminClient
-          .from('test_runs')
-          .delete()
-          .in('id', this.testRuns);
-        if (error) errors.push(`Test runs deletion failed: ${sanitizeErrorMessage(error.message)}`);
-      } catch (e: any) {
-        errors.push(`Test runs deletion exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 5. Delete projects
-    if (this.projects.length > 0) {
-      try {
-        const { error } = await adminClient
-          .from('projects')
-          .delete()
-          .in('id', this.projects);
-        if (error) errors.push(`Projects deletion failed: ${sanitizeErrorMessage(error.message)}`);
-      } catch (e: any) {
-        errors.push(`Projects deletion exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 6. Delete organization memberships
+    // Delete organization memberships
     // Delete only the exact membership rows created by this test run using both key fields: (organization_id, clerk_user_id).
     // This avoids broad deletion by organization_id alone and preserves pre-existing or unrelated records.
     if (this.memberships.length > 0) {
@@ -895,7 +883,7 @@ export class TestFixtureRegistry {
       }
     }
 
-    // 7. Delete organizations
+    // Delete organizations
     if (this.organizations.length > 0) {
       try {
         const { error } = await adminClient
@@ -921,143 +909,26 @@ export class TestFixtureRegistry {
     const lingering: string[] = [];
     const verificationErrors: string[] = [];
 
-    // 1. Verify notification preferences
-    if (this.preferences.length > 0) {
+    for (const spec of this.getOrderedTableSpecs()) {
+      if (spec.ids.length === 0) continue;
       try {
         const { data, error } = await adminClient
-          .from('notification_preferences')
-          .select('project_id')
-          .in('project_id', this.preferences);
+          .from(spec.table)
+          .select(spec.column)
+          .in(spec.column, spec.ids);
         if (error) {
-          verificationErrors.push(`Notification preferences verification query failed: ${sanitizeErrorMessage(error.message)}`);
+          verificationErrors.push(`${spec.label} verification query failed: ${sanitizeErrorMessage(error.message)}`);
         } else if (data && data.length > 0) {
-          lingering.push(`Notification preferences lingering (${data.length} records): ${data.map((d: any) => d.project_id).join(', ')}`);
+          lingering.push(
+            `${spec.label} lingering (${data.length} records): ${data.map((d: any) => d[spec.column]).join(', ')}`
+          );
         }
       } catch (e: any) {
-        verificationErrors.push(`Notification preferences verification query exception: ${sanitizeErrorMessage(e?.message)}`);
+        verificationErrors.push(`${spec.label} verification query exception: ${sanitizeErrorMessage(e?.message)}`);
       }
     }
 
-    // 2. Verify notification incidents
-    if (this.incidents.length > 0) {
-      try {
-        const { data, error } = await adminClient
-          .from('notification_incidents')
-          .select('id')
-          .in('id', this.incidents);
-        if (error) {
-          verificationErrors.push(`Notification incidents verification query failed: ${sanitizeErrorMessage(error.message)}`);
-        } else if (data && data.length > 0) {
-          lingering.push(`Notification incidents lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
-        }
-      } catch (e: any) {
-        verificationErrors.push(`Notification incidents verification query exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 3. Verify issues
-    if (this.issues.length > 0) {
-      try {
-        const { data, error } = await adminClient
-          .from('issues')
-          .select('id')
-          .in('id', this.issues);
-        if (error) {
-          verificationErrors.push(`Issues verification query failed: ${sanitizeErrorMessage(error.message)}`);
-        } else if (data && data.length > 0) {
-          lingering.push(`Issues lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
-        }
-      } catch (e: any) {
-        verificationErrors.push(`Issues verification query exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 3a. Verify release gate policies
-    if (this.releaseGatePolicies.length > 0) {
-      try {
-        const { data, error } = await adminClient
-          .from('release_gate_policies')
-          .select('id')
-          .in('id', this.releaseGatePolicies);
-        if (error) {
-          verificationErrors.push(`Release gate policies verification query failed: ${sanitizeErrorMessage(error.message)}`);
-        } else if (data && data.length > 0) {
-          lingering.push(`Release gate policies lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
-        }
-      } catch (e: any) {
-        verificationErrors.push(`Release gate policies verification query exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 3b. Verify deployments
-    if (this.deployments.length > 0) {
-      try {
-        const { data, error } = await adminClient
-          .from('deployments')
-          .select('id')
-          .in('id', this.deployments);
-        if (error) {
-          verificationErrors.push(`Deployments verification query failed: ${sanitizeErrorMessage(error.message)}`);
-        } else if (data && data.length > 0) {
-          lingering.push(`Deployments lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
-        }
-      } catch (e: any) {
-        verificationErrors.push(`Deployments verification query exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 3c. Verify environments
-    if (this.environments.length > 0) {
-      try {
-        const { data, error } = await adminClient
-          .from('project_environments')
-          .select('id')
-          .in('id', this.environments);
-        if (error) {
-          verificationErrors.push(`Project environments verification query failed: ${sanitizeErrorMessage(error.message)}`);
-        } else if (data && data.length > 0) {
-          lingering.push(`Project environments lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
-        }
-      } catch (e: any) {
-        verificationErrors.push(`Project environments verification query exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 4. Verify test runs
-    if (this.testRuns.length > 0) {
-      try {
-        const { data, error } = await adminClient
-          .from('test_runs')
-          .select('id')
-          .in('id', this.testRuns);
-        if (error) {
-          verificationErrors.push(`Test runs verification query failed: ${sanitizeErrorMessage(error.message)}`);
-        } else if (data && data.length > 0) {
-          lingering.push(`Test runs lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
-        }
-      } catch (e: any) {
-        verificationErrors.push(`Test runs verification query exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 5. Verify projects
-    if (this.projects.length > 0) {
-      try {
-        const { data, error } = await adminClient
-          .from('projects')
-          .select('id')
-          .in('id', this.projects);
-        if (error) {
-          verificationErrors.push(`Projects verification query failed: ${sanitizeErrorMessage(error.message)}`);
-        } else if (data && data.length > 0) {
-          lingering.push(`Projects lingering (${data.length} records): ${data.map((d: any) => d.id).join(', ')}`);
-        }
-      } catch (e: any) {
-        verificationErrors.push(`Projects verification query exception: ${sanitizeErrorMessage(e?.message)}`);
-      }
-    }
-
-    // 6. Verify organization memberships
+    // Verify organization memberships
     if (this.memberships.length > 0) {
       for (const m of this.memberships) {
         try {
@@ -1097,7 +968,7 @@ export class TestFixtureRegistry {
       }
     }
 
-    // 7. Verify organizations
+    // Verify organizations
     if (this.organizations.length > 0) {
       try {
         const { data, error } = await adminClient
