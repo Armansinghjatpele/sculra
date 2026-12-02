@@ -82,12 +82,9 @@ describe('Sculra Dashboard Demo Data Structures', () => {
       expect(searchHtml).toContain('Search...');
 
       const accordionHtml = renderToString(
-        React.createElement(Accordion, {
-          children: React.createElement(AccordionItem, {
-            title: 'Test Accordion',
-            children: 'Content',
-          }),
-        })
+        <Accordion>
+          <AccordionItem title="Test Accordion">Content</AccordionItem>
+        </Accordion>
       );
       expect(accordionHtml).toContain('Test Accordion');
     });

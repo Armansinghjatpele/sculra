@@ -281,32 +281,25 @@ describe('Prompt 68: Core Routes Stability & Boundary Hardening', () => {
 
       // Dialog SSR
       const dialogHtml = renderToString(
-        React.createElement(Dialog, {
-          isOpen: false,
-          onClose: () => {},
-          title: 'Test Modal',
-          children: React.createElement('span', null, 'Modal Body'),
-        })
+        <Dialog isOpen={false} onClose={() => {}} title="Test Modal">
+          <span>Modal Body</span>
+        </Dialog>
       );
       expect(dialogHtml).toBeDefined();
 
       // Drawer SSR
       const drawerHtml = renderToString(
-        React.createElement(Drawer, {
-          isOpen: false,
-          onClose: () => {},
-          title: 'Sidebar Drawer',
-          children: React.createElement('span', null, 'Drawer Content'),
-        })
+        <Drawer isOpen={false} onClose={() => {}} title="Sidebar Drawer">
+          <span>Drawer Content</span>
+        </Drawer>
       );
       expect(drawerHtml).toBeDefined();
 
       // Dropdown SSR
       const dropdownHtml = renderToString(
-        React.createElement(Dropdown, {
-          trigger: React.createElement('button', null, 'Options'),
-          children: React.createElement('div', null, 'Item 1'),
-        })
+        <Dropdown trigger={<button type="button">Options</button>}>
+          <div>Item 1</div>
+        </Dropdown>
       );
       expect(dropdownHtml).toContain('Options');
     });
