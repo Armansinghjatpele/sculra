@@ -725,6 +725,21 @@ export class TestFixtureRegistry {
   private projectSources: string[] = [];
   private fixRemediations: string[] = [];
   private issueRemediationAnalyses: string[] = [];
+  private notifications: string[] = [];
+  private notificationSubscriptions: string[] = [];
+  private fixEvidence: string[] = [];
+  private autonomousEvents: string[] = [];
+  private autonomousDecisions: string[] = [];
+  private signalCorrelations: string[] = [];
+  private qaFeedbackMemory: string[] = [];
+  private qaTriggerDecisions: string[] = [];
+  private deploymentEvents: string[] = [];
+  private deploymentSnapshots: string[] = [];
+  private productionSignals: string[] = [];
+  private issueOccurrences: string[] = [];
+  private testEvidence: string[] = [];
+  private sourceHealthObservations: string[] = [];
+  private sourceSnapshots: string[] = [];
 
   recordOrg(id: string) {
     this.organizations.push(id);
@@ -834,10 +849,82 @@ export class TestFixtureRegistry {
     this.issueRemediationAnalyses.push(id);
   }
 
+  recordNotification(id: string) {
+    this.notifications.push(id);
+  }
+
+  recordNotificationSubscription(id: string) {
+    this.notificationSubscriptions.push(id);
+  }
+
+  recordFixEvidence(id: string) {
+    this.fixEvidence.push(id);
+  }
+
+  recordAutonomousEvent(id: string) {
+    this.autonomousEvents.push(id);
+  }
+
+  recordAutonomousDecision(id: string) {
+    this.autonomousDecisions.push(id);
+  }
+
+  recordSignalCorrelation(id: string) {
+    this.signalCorrelations.push(id);
+  }
+
+  recordQaFeedbackMemory(id: string) {
+    this.qaFeedbackMemory.push(id);
+  }
+
+  recordQaTriggerDecision(id: string) {
+    this.qaTriggerDecisions.push(id);
+  }
+
+  recordDeploymentEvent(id: string) {
+    this.deploymentEvents.push(id);
+  }
+
+  recordDeploymentSnapshot(id: string) {
+    this.deploymentSnapshots.push(id);
+  }
+
+  recordProductionSignal(id: string) {
+    this.productionSignals.push(id);
+  }
+
+  recordIssueOccurrence(id: string) {
+    this.issueOccurrences.push(id);
+  }
+
+  recordTestEvidence(id: string) {
+    this.testEvidence.push(id);
+  }
+
+  recordSourceHealthObservation(id: string) {
+    this.sourceHealthObservations.push(id);
+  }
+
+  recordSourceSnapshot(id: string) {
+    this.sourceSnapshots.push(id);
+  }
+
   private getOrderedTableSpecs(): { ids: string[]; table: string; label: string; column: string }[] {
     return [
+      { ids: this.notifications, table: 'notifications', label: 'Notifications', column: 'id' },
+      { ids: this.notificationSubscriptions, table: 'notification_subscriptions', label: 'Notification subscriptions', column: 'id' },
       { ids: this.preferences, table: 'notification_preferences', label: 'Notification preferences', column: 'project_id' },
       { ids: this.incidents, table: 'notification_incidents', label: 'Notification incidents', column: 'id' },
+      { ids: this.fixEvidence, table: 'fix_evidence', label: 'Fix evidence', column: 'id' },
+      { ids: this.autonomousEvents, table: 'autonomous_events', label: 'Autonomous events', column: 'id' },
+      { ids: this.autonomousDecisions, table: 'autonomous_decisions', label: 'Autonomous decisions', column: 'id' },
+      { ids: this.signalCorrelations, table: 'signal_correlations', label: 'Signal correlations', column: 'id' },
+      { ids: this.qaFeedbackMemory, table: 'qa_feedback_memory', label: 'QA feedback memory', column: 'id' },
+      { ids: this.qaTriggerDecisions, table: 'qa_trigger_decisions', label: 'QA trigger decisions', column: 'id' },
+      { ids: this.deploymentEvents, table: 'deployment_events', label: 'Deployment events', column: 'id' },
+      { ids: this.deploymentSnapshots, table: 'deployment_snapshots', label: 'Deployment snapshots', column: 'id' },
+      { ids: this.productionSignals, table: 'production_signals', label: 'Production signals', column: 'id' },
+      { ids: this.issueOccurrences, table: 'issue_occurrences', label: 'Issue occurrences', column: 'id' },
       { ids: this.humanApprovals, table: 'human_approvals', label: 'Human approvals', column: 'id' },
       { ids: this.fixRemediations, table: 'fix_remediations', label: 'Fix remediations', column: 'id' },
       { ids: this.issueRemediationAnalyses, table: 'issue_remediation_analyses', label: 'Issue remediation analyses', column: 'id' },
@@ -854,11 +941,14 @@ export class TestFixtureRegistry {
       { ids: this.qaCampaigns, table: 'qa_campaigns', label: 'QA campaigns', column: 'id' },
       { ids: this.deployments, table: 'deployments', label: 'Deployments', column: 'id' },
       { ids: this.environments, table: 'project_environments', label: 'Project environments', column: 'id' },
+      { ids: this.sourceHealthObservations, table: 'source_health_observations', label: 'Source health observations', column: 'id' },
+      { ids: this.sourceSnapshots, table: 'source_snapshots', label: 'Source snapshots', column: 'id' },
       { ids: this.projectSources, table: 'project_sources', label: 'Project sources', column: 'id' },
       { ids: this.credentialAccessLogs, table: 'credential_access_logs', label: 'Credential access logs', column: 'id' },
       { ids: this.credentialRotations, table: 'credential_rotations', label: 'Credential rotations', column: 'id' },
       { ids: this.credentialSecrets, table: 'credential_secrets', label: 'Credential secrets', column: 'id' },
       { ids: this.credentialRecords, table: 'credential_records', label: 'Credential records', column: 'id' },
+      { ids: this.testEvidence, table: 'test_evidence', label: 'Test evidence', column: 'id' },
       { ids: this.testRuns, table: 'test_runs', label: 'Test runs', column: 'id' },
       { ids: this.projects, table: 'projects', label: 'Projects', column: 'id' },
     ];
