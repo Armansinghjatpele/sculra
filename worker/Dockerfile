@@ -16,7 +16,7 @@
 # ------------------------------------------------------------------------------
 # Stage 1: Build stage
 # ------------------------------------------------------------------------------
-FROM node:20-bookworm-slim AS builder
+FROM node:24-bookworm-slim AS builder
 
 WORKDIR /app
 

@@ -22,6 +22,9 @@ import {
   WorkerLogger,
   WorkerDaemon,
   JobExecutor,
+  isAnonOrClientSupabaseKey,
+  resolveWorkerSupabaseCredentials,
+  createConfiguredSupabaseClient,
 } from '../src';
 
 describe('Execution Layer Unit Tests', () => {
@@ -586,26 +589,129 @@ describe('Execution Layer Unit Tests', () => {
       spy.mockRestore();
     });
 
+    function buildTestJwt(role: string): string {
+      return [
+        Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
+        Buffer.from(JSON.stringify({ iss: 'supabase', role, exp: 1983812996 })).toString('base64url'),
+        'signature-placeholder-value',
+      ].join('.');
+    }
+
+    function withEnvRestore(fn: () => void): void {
+      const snapshot = {
+        NODE_ENV: process.env.NODE_ENV,
+        SUPABASE_URL: process.env.SUPABASE_URL,
+        NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
+        SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+        NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+      };
+      try {
+        fn();
+      } finally {
+        for (const [k, v] of Object.entries(snapshot)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+    }
+
     it('strictly requires SUPABASE_SERVICE_ROLE_KEY in production mode', () => {
-      const originalEnv = process.env.NODE_ENV;
-      const originalKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+      withEnvRestore(() => {
+        process.env.NODE_ENV = 'production';
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-      process.env.NODE_ENV = 'production';
-      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        expect(() => {
+          new WorkerDaemon({
+            supabaseUrl: 'https://test.supabase.co',
+            supabaseServiceKey: undefined,
+            supabaseClient: undefined,
+          });
+        }).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+      });
+    });
 
-      expect(() => {
-        new WorkerDaemon({
-          supabaseUrl: 'https://test.supabase.co',
-          supabaseServiceKey: undefined,
-          supabaseClient: undefined,
+    it('resolves credentials cleanly without client construction and blocks anon or non-service keys in production', () => {
+      const fakeAnonJwt = buildTestJwt('anon');
+      const fakeAuthenticatedJwt = buildTestJwt('authenticated');
+      const fakeServiceJwt = buildTestJwt('service_role');
+
+      expect(isAnonOrClientSupabaseKey(fakeAnonJwt)).toBe(true);
+      expect(isAnonOrClientSupabaseKey(fakeAuthenticatedJwt)).toBe(true);
+      expect(isAnonOrClientSupabaseKey(fakeServiceJwt)).toBe(false);
+      expect(isAnonOrClientSupabaseKey('opaque-anon-key', 'opaque-anon-key')).toBe(true);
+
+      // Missing service key in production must not fall back to NEXT_PUBLIC_SUPABASE_ANON_KEY
+      const missingService = resolveWorkerSupabaseCredentials({
+        env: {
+          NODE_ENV: 'production',
+          SUPABASE_URL: ' https://worker-prod.supabase.co ',
+          NEXT_PUBLIC_SUPABASE_URL: 'https://public-fallback.supabase.co',
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: fakeAnonJwt,
+        },
+      });
+      expect(missingService.supabaseUrl).toBe('https://worker-prod.supabase.co');
+      expect(missingService.isProduction).toBe(true);
+      expect(missingService.effectiveKey).toBe('');
+      expect(missingService.hasAnonSubstitution).toBe(false);
+
+      // Explicit match with NEXT_PUBLIC_SUPABASE_ANON_KEY is flagged and cleared in production
+      const matchedAnon = resolveWorkerSupabaseCredentials({
+        env: {
+          NODE_ENV: 'production',
+          SUPABASE_URL: 'https://worker-prod.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: 'custom-anon-key-value-123456',
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: 'custom-anon-key-value-123456',
+        },
+      });
+      expect(matchedAnon.hasAnonSubstitution).toBe(true);
+      expect(matchedAnon.effectiveKey).toBe('');
+
+      // Non-service-role JWTs are flagged and cleared even when NEXT_PUBLIC_SUPABASE_ANON_KEY is unset
+      for (const badJwt of [fakeAnonJwt, fakeAuthenticatedJwt]) {
+        const badRole = resolveWorkerSupabaseCredentials({
+          env: {
+            NODE_ENV: 'production',
+            SUPABASE_URL: 'https://worker-prod.supabase.co',
+            SUPABASE_SERVICE_ROLE_KEY: badJwt,
+          },
         });
-      }).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+        expect(badRole.hasAnonSubstitution).toBe(true);
+        expect(badRole.effectiveKey).toBe('');
+      }
 
-      process.env.NODE_ENV = originalEnv;
-      process.env.SUPABASE_SERVICE_ROLE_KEY = originalKey;
+      // Non-production allows explicit development anon fallback without conflating serviceRoleKey
+      const devFallback = resolveWorkerSupabaseCredentials({
+        env: {
+          NODE_ENV: 'development',
+          NEXT_PUBLIC_SUPABASE_URL: 'https://dev-local.supabase.co',
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: fakeAnonJwt,
+        },
+      });
+      expect(devFallback.isProduction).toBe(false);
+      expect(devFallback.supabaseUrl).toBe('https://dev-local.supabase.co');
+      expect(devFallback.serviceRoleKey).toBe('');
+      expect(devFallback.effectiveKey).toBe(fakeAnonJwt);
+
+      // Valid production service_role credentials resolve cleanly
+      const validProd = resolveWorkerSupabaseCredentials({
+        env: {
+          NODE_ENV: 'production',
+          SUPABASE_URL: 'https://worker-prod.supabase.co',
+          NEXT_PUBLIC_SUPABASE_URL: 'https://public-ignored.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: fakeServiceJwt,
+        },
+      });
+      expect(validProd.hasAnonSubstitution).toBe(false);
+      expect(validProd.supabaseUrl).toBe('https://worker-prod.supabase.co');
+      expect(validProd.effectiveKey).toBe(fakeServiceJwt);
     });
 
     it.each([
+      {
+        name: 'createConfiguredSupabaseClient',
+        construct: (cfg?: { supabaseUrl?: string; supabaseServiceKey?: string }) =>
+          createConfiguredSupabaseClient(cfg || {}),
+      },
       {
         name: 'WorkerDaemon',
         construct: (cfg?: { supabaseUrl?: string; supabaseServiceKey?: string }) => new WorkerDaemon(cfg),
@@ -615,55 +721,74 @@ describe('Execution Layer Unit Tests', () => {
         construct: (cfg?: { supabaseUrl?: string; supabaseServiceKey?: string }) => new JobExecutor(cfg),
       },
     ])(
-      '$name honors SUPABASE_URL in production and rejects anon fallback or anon JWT substitution',
+      '$name rejects anon fallback and non-service-role JWTs in production before Realtime initialization',
       ({ construct }) => {
-        const snapshot = {
-          NODE_ENV: process.env.NODE_ENV,
-          SUPABASE_URL: process.env.SUPABASE_URL,
-          NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
-          SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
-          NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-        };
+        const fakeAnonJwt = buildTestJwt('anon');
+        const fakeAuthJwt = buildTestJwt('authenticated');
+        const wsDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket');
 
-        const fakeAnonJwt = [
-          Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
-          Buffer.from(JSON.stringify({ iss: 'supabase', role: 'anon', exp: 1983812996 })).toString('base64url'),
-          'signature-placeholder-value',
-        ].join('.');
+        withEnvRestore(() => {
+          // Verify rejection executes prior to Supabase/Realtime client creation even without WebSocket
+          Reflect.deleteProperty(globalThis, 'WebSocket');
+          try {
+            process.env.NODE_ENV = 'production';
+            process.env.SUPABASE_URL = 'https://worker-prod.supabase.co';
+            delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+            process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = fakeAnonJwt;
+            delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-        try {
+            expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+
+            process.env.SUPABASE_SERVICE_ROLE_KEY = fakeAnonJwt;
+            expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+
+            delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+            expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+
+            process.env.SUPABASE_SERVICE_ROLE_KEY = fakeAuthJwt;
+            expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+          } finally {
+            if (wsDescriptor) {
+              Object.defineProperty(globalThis, 'WebSocket', wsDescriptor);
+            }
+          }
+        });
+      }
+    );
+
+    it.each([
+      {
+        name: 'WorkerDaemon',
+        construct: (cfg?: { supabaseUrl?: string; supabaseServiceKey?: string }) => new WorkerDaemon(cfg),
+        getClient: (instance: any) => instance.supabase,
+      },
+      {
+        name: 'JobExecutor',
+        construct: (cfg?: { supabaseUrl?: string; supabaseServiceKey?: string }) => new JobExecutor(cfg),
+        getClient: (instance: any) => instance.supabase,
+      },
+    ])(
+      '$name constructs a real Supabase client in production honoring SUPABASE_URL over NEXT_PUBLIC_SUPABASE_URL',
+      ({ construct, getClient }) => {
+        const fakeServiceJwt = buildTestJwt('service_role');
+
+        withEnvRestore(() => {
           process.env.NODE_ENV = 'production';
           process.env.SUPABASE_URL = 'https://worker-prod.supabase.co';
-          delete process.env.NEXT_PUBLIC_SUPABASE_URL;
-          process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = fakeAnonJwt;
-          delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-          // 1. Must not fall back to NEXT_PUBLIC_SUPABASE_ANON_KEY in production
-          expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
-
-          // 2. Rejects explicit anon-key match in production
-          process.env.SUPABASE_SERVICE_ROLE_KEY = fakeAnonJwt;
-          expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
-
-          // 3. Rejects role='anon' JWT even if NEXT_PUBLIC_SUPABASE_ANON_KEY is unset
-          delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-          expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
-
-          // 4. Succeeds with SUPABASE_URL (no NEXT_PUBLIC_SUPABASE_URL) and valid service_role key
-          const fakeServiceJwt = [
-            Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
-            Buffer.from(JSON.stringify({ iss: 'supabase', role: 'service_role', exp: 1983812996 })).toString('base64url'),
-            'signature-placeholder-value',
-          ].join('.');
+          process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://public-fallback.supabase.co';
           process.env.SUPABASE_SERVICE_ROLE_KEY = fakeServiceJwt;
-          const instance = construct() as any;
-          expect(instance.supabase).not.toBeNull();
-        } finally {
-          for (const [k, v] of Object.entries(snapshot)) {
-            if (v === undefined) delete process.env[k];
-            else process.env[k] = v;
-          }
-        }
+
+          const instance = construct();
+          const client = getClient(instance);
+          expect(client).not.toBeNull();
+          expect(client.supabaseUrl).toBe('https://worker-prod.supabase.co');
+
+          delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+          const noPublicInstance = construct();
+          const noPublicClient = getClient(noPublicInstance);
+          expect(noPublicClient).not.toBeNull();
+          expect(noPublicClient.supabaseUrl).toBe('https://worker-prod.supabase.co');
+        });
       }
     );
   });
