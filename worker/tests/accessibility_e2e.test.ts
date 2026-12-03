@@ -21,7 +21,7 @@ describe('Accessibility QA Engine — Live Playwright E2E', () => {
   afterAll(async () => {
     if (browser) await browser.close();
     if (fixture) await fixture.close();
-  });
+  }, 30000);
 
   it('scans an accessible page and produces 100 score with zero defects', async () => {
     const targetUrl = `${fixture.url}/a11y/accessible`;

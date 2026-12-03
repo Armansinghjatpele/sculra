@@ -21,6 +21,7 @@ import {
   ExecutionMetricsTracker,
   WorkerLogger,
   WorkerDaemon,
+  JobExecutor,
 } from '../src';
 
 describe('Execution Layer Unit Tests', () => {
@@ -447,6 +448,116 @@ describe('Execution Layer Unit Tests', () => {
         })
       );
     });
+
+    function createEmptyScanMock(rpcImpl: any) {
+      return {
+        rpc: vi.fn(rpcImpl),
+        from: vi.fn(() => ({
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              lt: vi.fn().mockResolvedValue({ data: [], error: null }),
+            }),
+          }),
+        })),
+      } as any;
+    }
+
+    it('consumes scalar integer 0 from fail_exhausted_stale_jobs() when zero jobs need recovery', async () => {
+      const mockSupabase = createEmptyScanMock(async () => ({ data: 0, error: null }));
+      const scanner = new JobRecoveryScanner(mockSupabase);
+      const result = await scanner.scanAndRecoverStaleJobs(3);
+
+      expect(result.failedCount).toBe(0);
+      expect(result.recoveredCount).toBe(0);
+      expect(result.details).toEqual([]);
+      expect(mockSupabase.rpc).toHaveBeenCalledWith('fail_exhausted_stale_jobs');
+    });
+
+    it('consumes positive scalar integer from fail_exhausted_stale_jobs() while requeuing recoverable jobs', async () => {
+      const updateMock = vi.fn().mockReturnValue({
+        eq: vi.fn().mockReturnValue({
+          eq: vi.fn().mockResolvedValue({ error: null }),
+        }),
+      });
+      const mockSupabase = {
+        rpc: vi.fn().mockResolvedValue({ data: 2, error: null }),
+        from: vi.fn((table: string) => ({
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              lt: vi.fn().mockResolvedValue({
+                data:
+                  table === 'qa_campaigns'
+                    ? [
+                        {
+                          id: 'camp-recoverable-after-rpc',
+                          attempt: 1,
+                          max_attempts: 3,
+                          worker_id: 'dead-worker',
+                          recovery_count: 0,
+                        },
+                      ]
+                    : [],
+                error: null,
+              }),
+            }),
+          }),
+          update: updateMock,
+        })),
+      } as any;
+
+      const scanner = new JobRecoveryScanner(mockSupabase);
+      const result = await scanner.scanAndRecoverStaleJobs(3);
+
+      expect(result.failedCount).toBe(2);
+      expect(result.recoveredCount).toBe(1);
+      expect(result.details).toHaveLength(1);
+      expect(result.details[0].action).toBe('REQUEUED');
+    });
+
+    it.each([
+      { label: 'null', rpcResult: { data: null, error: null } },
+      { label: 'unexpected object shape', rpcResult: { data: { recovered_count: 99, failed_count: 42 }, error: null } },
+      { label: 'negative integer', rpcResult: { data: -1, error: null } },
+      { label: 'RPC error object', rpcResult: { data: null, error: { message: 'permission denied (42501)' } } },
+    ])('ignores $label from fail_exhausted_stale_jobs() and falls back safely to SQL scan', async ({ rpcResult }) => {
+      const updateMock = vi.fn().mockReturnValue({
+        eq: vi.fn().mockReturnValue({
+          eq: vi.fn().mockResolvedValue({ error: null }),
+        }),
+      });
+      const mockSupabase = {
+        rpc: vi.fn().mockResolvedValue(rpcResult),
+        from: vi.fn((table: string) => ({
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              lt: vi.fn().mockResolvedValue({
+                data:
+                  table === 'test_runs'
+                    ? [
+                        {
+                          id: 'run-exhausted-fallback',
+                          attempt: 3,
+                          max_attempts: 3,
+                          worker_id: 'dead-worker-3',
+                          recovery_count: 2,
+                        },
+                      ]
+                    : [],
+                error: null,
+              }),
+            }),
+          }),
+          update: updateMock,
+        })),
+      } as any;
+
+      const scanner = new JobRecoveryScanner(mockSupabase);
+      const result = await scanner.scanAndRecoverStaleJobs(3);
+
+      expect(result.failedCount).toBe(1);
+      expect(result.recoveredCount).toBe(0);
+      expect(result.details[0]).toMatchObject({ jobId: 'run-exhausted-fallback', action: 'FAILED_EXHAUSTED' });
+    });
   });
 
   describe('8. Secret Masking & Security Hardening', () => {
@@ -493,5 +604,67 @@ describe('Execution Layer Unit Tests', () => {
       process.env.NODE_ENV = originalEnv;
       process.env.SUPABASE_SERVICE_ROLE_KEY = originalKey;
     });
+
+    it.each([
+      {
+        name: 'WorkerDaemon',
+        construct: (cfg?: { supabaseUrl?: string; supabaseServiceKey?: string }) => new WorkerDaemon(cfg),
+      },
+      {
+        name: 'JobExecutor',
+        construct: (cfg?: { supabaseUrl?: string; supabaseServiceKey?: string }) => new JobExecutor(cfg),
+      },
+    ])(
+      '$name honors SUPABASE_URL in production and rejects anon fallback or anon JWT substitution',
+      ({ construct }) => {
+        const snapshot = {
+          NODE_ENV: process.env.NODE_ENV,
+          SUPABASE_URL: process.env.SUPABASE_URL,
+          NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
+          SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+        };
+
+        const fakeAnonJwt = [
+          Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
+          Buffer.from(JSON.stringify({ iss: 'supabase', role: 'anon', exp: 1983812996 })).toString('base64url'),
+          'signature-placeholder-value',
+        ].join('.');
+
+        try {
+          process.env.NODE_ENV = 'production';
+          process.env.SUPABASE_URL = 'https://worker-prod.supabase.co';
+          delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+          process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = fakeAnonJwt;
+          delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+          // 1. Must not fall back to NEXT_PUBLIC_SUPABASE_ANON_KEY in production
+          expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+
+          // 2. Rejects explicit anon-key match in production
+          process.env.SUPABASE_SERVICE_ROLE_KEY = fakeAnonJwt;
+          expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+
+          // 3. Rejects role='anon' JWT even if NEXT_PUBLIC_SUPABASE_ANON_KEY is unset
+          delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+          expect(() => construct()).toThrow(/SUPABASE_SERVICE_ROLE_KEY is required for production worker/);
+
+          // 4. Succeeds with SUPABASE_URL (no NEXT_PUBLIC_SUPABASE_URL) and valid service_role key
+          const fakeServiceJwt = [
+            Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
+            Buffer.from(JSON.stringify({ iss: 'supabase', role: 'service_role', exp: 1983812996 })).toString('base64url'),
+            'signature-placeholder-value',
+          ].join('.');
+          process.env.SUPABASE_SERVICE_ROLE_KEY = fakeServiceJwt;
+          const instance = construct() as any;
+          expect(instance.supabase).not.toBeNull();
+        } finally {
+          for (const [k, v] of Object.entries(snapshot)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+          }
+        }
+      }
+    );
   });
 });

@@ -1104,6 +1104,7 @@ export async function createFixtureServer(): Promise<FixtureServer> {
         url,
         close: async () => {
           return new Promise<void>((resClose) => {
+            server.closeAllConnections?.();
             server.close(() => resClose());
           });
         },

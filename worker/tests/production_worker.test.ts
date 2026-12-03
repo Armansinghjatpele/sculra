@@ -90,6 +90,30 @@ describe('Prompt 53: Production Worker Infrastructure & Containerization', () =>
       expect(config.supabaseServiceRoleKey).toContain('test-service-role-key');
     });
 
+    it('prioritizes SUPABASE_URL over NEXT_PUBLIC_SUPABASE_URL and rejects anon-role JWT even when NEXT_PUBLIC_SUPABASE_ANON_KEY is unset', () => {
+      const cfg = validateWorkerConfig({
+        NODE_ENV: 'production',
+        SUPABASE_URL: 'https://server-primary.supabase.co',
+        NEXT_PUBLIC_SUPABASE_URL: 'https://public-fallback.supabase.co',
+        SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key-123456789012345',
+      });
+      expect(cfg.supabaseUrl).toBe('https://server-primary.supabase.co');
+
+      const anonJwt = [
+        Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
+        Buffer.from(JSON.stringify({ iss: 'supabase', role: 'anon', exp: 1983812996 })).toString('base64url'),
+        'sig',
+      ].join('.');
+
+      expect(() =>
+        validateWorkerConfig({
+          NODE_ENV: 'production',
+          SUPABASE_URL: 'https://server-primary.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: anonJwt,
+        })
+      ).toThrow(StartupConfigurationError);
+    });
+
     it('sanitizes configuration for safe logging without exposing secrets', () => {
       const config: WorkerConfig = {
         supabaseUrl: 'https://safe-url.supabase.co',

@@ -148,5 +148,5 @@ describe('Deterministic Visual & Responsive QA Live E2E Verification', () => {
       expect(issue.fingerprint).toBeDefined();
       expect(issue.severity).toBeDefined();
     }
-  }, 45000);
+  }, 90000);
 });

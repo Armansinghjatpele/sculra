@@ -42,16 +42,29 @@ export class JobRecoveryScanner {
 
     if (!this.supabase) return result;
 
-    // 1. Try DB RPC `fail_exhausted_stale_jobs`
+    // 1. Try DB RPC `fail_exhausted_stale_jobs()` which transitions exhausted stale jobs
+    //    (attempt >= max_attempts) to FAILED/failed and returns a scalar integer count.
+    //    Recoverable stale jobs (attempt < max_attempts) are still scanned and requeued below.
     try {
       const { data: rpcData, error: rpcError } = await this.supabase.rpc('fail_exhausted_stale_jobs');
-      if (!rpcError && rpcData && typeof rpcData.recovered_count === 'number') {
-        result.recoveredCount = rpcData.recovered_count;
-        result.failedCount = rpcData.failed_count;
-        return result;
+      if (!rpcError && typeof rpcData === 'number' && Number.isInteger(rpcData) && rpcData >= 0) {
+        result.failedCount += rpcData;
+        if (rpcData > 0) {
+          this.logger.log('exhausted_stale_jobs_failed_via_rpc', { failedCount: rpcData });
+        }
+      } else if (rpcError) {
+        this.logger.warn('fail_exhausted_stale_jobs_rpc_error', {
+          error: rpcError.message || String(rpcError),
+        });
+      } else if (rpcData !== null && rpcData !== undefined) {
+        this.logger.warn('fail_exhausted_stale_jobs_unexpected_response', {
+          responseType: typeof rpcData,
+        });
       }
-    } catch (rpcErr) {
-      // Fallback below
+    } catch (rpcErr: any) {
+      this.logger.warn('fail_exhausted_stale_jobs_rpc_exception', {
+        error: rpcErr?.message || String(rpcErr),
+      });
     }
 
     // 2. Fallback SQL-based scan

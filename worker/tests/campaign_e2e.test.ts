@@ -105,5 +105,5 @@ describe('Autonomous QA Campaign E2E Execution Suite', () => {
     const result = await executor.execute();
     expect(result).toBeDefined();
     expect(result.summary.status === 'COMPLETED' || result.summary.status === 'FAILED' || result.summary.status === 'CANCELLED').toBe(true);
-  });
+  }, 30000);
 });

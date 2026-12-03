@@ -111,12 +111,14 @@ class InMemoryDatabase {
           return { data: true, error: null };
         }
 
+        // Matches actual PostgreSQL `fail_exhausted_stale_jobs()` contract (migrations 20260910000000 & 20261202000002):
+        // transitions ONLY exhausted stale jobs (attempt >= max_attempts) to FAILED/failed and returns scalar integer count.
+        // Recoverable stale jobs (attempt < max_attempts) are requeued by JobRecoveryScanner's SQL scan.
         if (funcName === 'fail_exhausted_stale_jobs') {
           const now = new Date();
-          let recovered = 0;
           let failed = 0;
 
-          for (const [id, c] of db.campaigns.entries()) {
+          for (const [, c] of db.campaigns.entries()) {
             if (c.status === 'RUNNING' && c.lease_expires_at && new Date(c.lease_expires_at) < now) {
               const attempt = c.attempt || 1;
               const maxAttempts = c.max_attempts || 3;
@@ -126,19 +128,26 @@ class InMemoryDatabase {
                 c.lease_expires_at = null;
                 c.completed_at = now.toISOString();
                 failed++;
-              } else {
-                c.status = 'QUEUED';
-                c.previous_worker_id = c.worker_id;
-                c.worker_id = null;
-                c.recovery_count = (c.recovery_count || 0) + 1;
-                c.lease_expires_at = null;
-                recovered++;
+              }
+            }
+          }
+
+          for (const [, r] of db.testRuns.entries()) {
+            if (r.status === 'running' && r.lease_expires_at && new Date(r.lease_expires_at) < now) {
+              const attempt = r.attempt || 1;
+              const maxAttempts = r.max_attempts || 3;
+              if (attempt >= maxAttempts) {
+                r.status = 'failed';
+                r.error_code = 'MAX_ATTEMPTS_EXCEEDED';
+                r.lease_expires_at = null;
+                r.completed_at = now.toISOString();
+                failed++;
               }
             }
           }
 
           return {
-            data: { recovered_count: recovered, failed_count: failed },
+            data: failed,
             error: null,
           };
         }
@@ -150,20 +159,41 @@ class InMemoryDatabase {
         const table = tableName === 'qa_campaigns' ? db.campaigns : db.testRuns;
 
         return {
+          select: vi.fn(() => ({
+            eq: vi.fn((col: string, val: any) => ({
+              lt: vi.fn(async (ltCol: string, ltVal: string) => {
+                const matched = Array.from(table.values()).filter(
+                  (rec) => rec[col] === val && rec[ltCol] && rec[ltCol] < ltVal
+                );
+                return { data: matched.map((m) => ({ ...m })), error: null };
+              }),
+            })),
+          })),
           update: vi.fn((updates: any) => ({
             eq: vi.fn((f1: string, v1: any) => ({
-              eq: vi.fn((f2: string, v2: any) => ({
-                select: vi.fn(() => ({
-                  maybeSingle: vi.fn(async () => {
-                    const record = table.get(v1);
-                    if (!record) return { data: null, error: null };
-                    if (record[f2] !== v2) return { data: null, error: null }; // Ownership mismatch!
+              eq: vi.fn((f2: string, v2: any) => {
+                const applyUpdate = () => {
+                  const record = table.get(v1);
+                  if (!record || record[f2] !== v2) {
+                    return null;
+                  }
+                  Object.assign(record, updates);
+                  return { ...record };
+                };
 
-                    Object.assign(record, updates);
-                    return { data: record, error: null };
-                  }),
-                })),
-              })),
+                return {
+                  select: vi.fn(() => ({
+                    maybeSingle: vi.fn(async () => ({
+                      data: applyUpdate(),
+                      error: null,
+                    })),
+                  })),
+                  then: (resolve: (val: { error: null }) => void) => {
+                    applyUpdate();
+                    return Promise.resolve({ error: null }).then(resolve);
+                  },
+                };
+              }),
             })),
           })),
         };

@@ -4,6 +4,7 @@
 // Centralized configuration validator distinguishing REQUIRED, OPTIONAL,
 // DEVELOPMENT-ONLY, and TEST-ONLY variables. Fails fast in production without leaking secrets.
 
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { StartupConfigurationError } from './errors';
 
 export type VariableClassification =
@@ -158,13 +159,56 @@ export interface SafeWorkerConfig {
   isProduction: boolean;
 }
 
+export interface ResolveWorkerSupabaseOptions {
+  supabaseUrl?: string;
+  supabaseServiceKey?: string;
+  env?: Record<string, string | undefined>;
+  allowAnonFallbackInNonProd?: boolean;
+}
+
+export interface ResolvedWorkerSupabaseCredentials {
+  supabaseUrl: string;
+  serviceRoleKey: string;
+  effectiveKey: string;
+  anonKey: string;
+  nodeEnv: 'production' | 'development' | 'test';
+  isProduction: boolean;
+  hasAnonSubstitution: boolean;
+}
+
 /**
- * Validates and extracts a typed WorkerConfig from environment variables.
- * Fails fast with StartupConfigurationError on any validation error.
+ * Inspects a candidate API key to determine whether it is an anonymous or non-service JWT
+ * (either matching NEXT_PUBLIC_SUPABASE_ANON_KEY or carrying a non-service_role JWT claim).
  */
-export function validateWorkerConfig(
-  env: Record<string, string | undefined> = process.env
-): WorkerConfig {
+export function isAnonOrClientSupabaseKey(candidateKey: string, envAnonKey?: string): boolean {
+  const trimmed = candidateKey.trim();
+  if (!trimmed) return false;
+  if (envAnonKey && trimmed === envAnonKey.trim()) return true;
+
+  const parts = trimmed.split('.');
+  if (parts.length !== 3) return false;
+
+  try {
+    const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(payloadJson) as Record<string, unknown>;
+    if (typeof payload.role === 'string') {
+      return payload.role.trim().toLowerCase() !== 'service_role';
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Shared credential resolver across ProductionWorkerServer, WorkerDaemon, and JobExecutor.
+ * Prioritizes SUPABASE_URL over NEXT_PUBLIC_SUPABASE_URL and blocks anonymous keys in production.
+ */
+export function resolveWorkerSupabaseCredentials(
+  options: ResolveWorkerSupabaseOptions = {}
+): ResolvedWorkerSupabaseCredentials {
+  const env = options.env || process.env;
   const nodeEnvRaw = env.NODE_ENV || 'development';
   const nodeEnv = (nodeEnvRaw === 'production' || nodeEnvRaw === 'test' ? nodeEnvRaw : 'development') as
     | 'production'
@@ -172,8 +216,93 @@ export function validateWorkerConfig(
     | 'test';
   const isProduction = nodeEnv === 'production';
 
+  const supabaseUrl = (
+    options.supabaseUrl ||
+    env.SUPABASE_URL ||
+    env.NEXT_PUBLIC_SUPABASE_URL ||
+    ''
+  ).trim();
+
+  const serviceRoleKey = (
+    options.supabaseServiceKey ||
+    env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim();
+  const anonKey = (env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '').trim();
+  const allowAnonFallback = options.allowAnonFallbackInNonProd ?? true;
+  const hasAnonSubstitution = isProduction && isAnonOrClientSupabaseKey(serviceRoleKey, anonKey);
+
+  const effectiveKey = isProduction
+    ? hasAnonSubstitution
+      ? ''
+      : serviceRoleKey
+    : serviceRoleKey || (allowAnonFallback ? anonKey : '');
+
+  return {
+    supabaseUrl,
+    serviceRoleKey,
+    effectiveKey,
+    anonKey,
+    nodeEnv,
+    isProduction,
+    hasAnonSubstitution,
+  };
+}
+
+/**
+ * Constructs a Supabase client for WorkerDaemon or JobExecutor with strict production
+ * fail-closed enforcement against missing or anonymous keys.
+ */
+export function createConfiguredSupabaseClient(options: {
+  supabaseUrl?: string;
+  supabaseServiceKey?: string;
+  supabaseClient?: SupabaseClient;
+  env?: Record<string, string | undefined>;
+}): SupabaseClient | null {
+  if (options.supabaseClient) {
+    return options.supabaseClient;
+  }
+
+  const creds = resolveWorkerSupabaseCredentials({
+    supabaseUrl: options.supabaseUrl,
+    supabaseServiceKey: options.supabaseServiceKey,
+    env: options.env,
+  });
+
+  if (creds.isProduction) {
+    if (!creds.serviceRoleKey || creds.hasAnonSubstitution) {
+      throw new Error(
+        'SUPABASE_SERVICE_ROLE_KEY is required for production worker (anonymous keys are not permitted)'
+      );
+    }
+    if (!creds.supabaseUrl) {
+      throw new Error('SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL) is required for production worker');
+    }
+    if (creds.effectiveKey.length < 20) {
+      throw new Error('SUPABASE_SERVICE_ROLE_KEY appears invalid (less than 20 characters).');
+    }
+  }
+
+  if (creds.supabaseUrl && creds.effectiveKey) {
+    return createClient(creds.supabaseUrl, creds.effectiveKey, {
+      auth: { persistSession: false },
+    });
+  }
+
+  return null;
+}
+
+/**
+ * Validates and extracts a typed WorkerConfig from environment variables.
+ * Fails fast with StartupConfigurationError on any validation error.
+ */
+export function validateWorkerConfig(
+  env: Record<string, string | undefined> = process.env
+): WorkerConfig {
+  const creds = resolveWorkerSupabaseCredentials({ env });
+  const { nodeEnv, isProduction, supabaseUrl, serviceRoleKey, effectiveKey, hasAnonSubstitution } = creds;
+
   // 1. Resolve Supabase URL
-  const supabaseUrl = env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL || '';
   if (!supabaseUrl) {
     if (isProduction) {
       throw new StartupConfigurationError(
@@ -194,9 +323,6 @@ export function validateWorkerConfig(
   }
 
   // 2. Resolve and Validate Supabase Service Role Key
-  const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY || '';
-  const anonKey = env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
-
   if (isProduction) {
     if (!serviceRoleKey) {
       throw new StartupConfigurationError(
@@ -204,10 +330,10 @@ export function validateWorkerConfig(
       );
     }
 
-    // Guard against accidentally passing anon key as service-role key
-    if (anonKey && serviceRoleKey === anonKey) {
+    // Guard against accidentally passing anon key or non-service JWT as service-role key
+    if (hasAnonSubstitution) {
       throw new StartupConfigurationError(
-        'SUPABASE_SERVICE_ROLE_KEY cannot match NEXT_PUBLIC_SUPABASE_ANON_KEY in production. Anonymous key is not permitted for worker execution.'
+        'SUPABASE_SERVICE_ROLE_KEY cannot match NEXT_PUBLIC_SUPABASE_ANON_KEY or use a non-service JWT in production. Anonymous key is not permitted for worker execution.'
       );
     }
 
@@ -217,9 +343,6 @@ export function validateWorkerConfig(
       );
     }
   }
-
-  // Effective key for non-production environments
-  const effectiveKey = serviceRoleKey || (!isProduction ? anonKey : '');
 
   // 3. Concurrency
   let concurrency = 1;

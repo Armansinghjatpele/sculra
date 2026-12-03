@@ -4,7 +4,8 @@
 // Orchestrates test job execution: updates DB states, invokes Playwright runner,
 // saves evidence rows, and reports final status.
 
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { SupabaseClient } from '@supabase/supabase-js';
+import { createConfiguredSupabaseClient } from './config';
 import { BrowserRunner } from './runner';
 import { SupabaseEvidenceStorage, IEvidenceStorage, LocalEvidenceStorage } from './storage';
 import { WorkerLogger } from './logger';
@@ -37,24 +38,11 @@ export class JobExecutor {
   private storage: IEvidenceStorage;
 
   constructor(config: ExecutorConfig = {}) {
-    const url = config.supabaseUrl || process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const isProduction = process.env.NODE_ENV === 'production';
-    const key =
-      config.supabaseServiceKey ||
-      process.env.SUPABASE_SERVICE_ROLE_KEY ||
-      (!isProduction ? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY : undefined);
-
-    if (config.supabaseClient) {
-      this.supabase = config.supabaseClient;
-    } else if (url && key) {
-      this.supabase = createClient(url, key, {
-        auth: { persistSession: false },
-      });
-    }
-
-    if (isProduction && !this.supabase) {
-      throw new Error('SUPABASE_SERVICE_ROLE_KEY is required for production worker');
-    }
+    this.supabase = createConfiguredSupabaseClient({
+      supabaseUrl: config.supabaseUrl,
+      supabaseServiceKey: config.supabaseServiceKey,
+      supabaseClient: config.supabaseClient,
+    });
 
     if (config.storage) {
       this.storage = config.storage;
