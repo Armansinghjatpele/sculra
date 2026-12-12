@@ -59,4 +59,14 @@ jobs:
         run: pnpm test
 
       - name: Build Packages
-        run: pnpm build
+        env:
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY || vars.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL || vars.NEXT_PUBLIC_SUPABASE_URL }}
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY || vars.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}" ]; then
+            echo "::error::Missing NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY in GitHub Actions secrets or variables (required by ClerkProvider during Next.js static prerendering)."
+            exit 1
+          fi
+          echo "::notice::Verified NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY is available to Build Packages (value hidden)."
+          pnpm build
