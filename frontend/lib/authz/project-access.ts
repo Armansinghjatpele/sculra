@@ -3,7 +3,7 @@
 // ==============================================================================
 
 import { AuthContext } from './organization-access';
-import { ResourceAccessDeniedError } from './authorization-errors';
+import { OrgAccessDeniedError, ResourceAccessDeniedError } from './authorization-errors';
 import { getProject } from '../../services/db';
 
 export interface VerifiedProjectAccess {
@@ -13,9 +13,9 @@ export interface VerifiedProjectAccess {
 
 /**
  * Assures the target project exists and belongs to the authenticated user's active workspace scope.
- * 
- * If the project belongs to another organization or does not exist, throws ResourceAccessDeniedError (404),
- * guaranteeing that attackers cannot probe resource existence across organizations (IDOR defense).
+ *
+ * Fails closed if ownership/organization identifiers are missing or mismatched.
+ * Returns ResourceAccessDeniedError (404) for tenant/project mismatches to avoid IDOR leaks.
  */
 export async function requireProjectAccess(
   authContext: AuthContext,
@@ -31,45 +31,54 @@ export async function requireProjectAccess(
     throw new ResourceAccessDeniedError('Project', projectId);
   }
 
-  // Multi-tenant boundary check:
-  if (authContext.isPersonalWorkspace) {
-    // In personal sandbox:
-    // 1. Project must not belong to an organization
-    const projOrg = project.organization_id ?? project.organizationId;
-    if (projOrg !== null && projOrg !== undefined) {
-      throw new ResourceAccessDeniedError('Project', projectId);
-    }
-    if (project.clerk_organization_id || project.clerkOrgId) {
-      throw new ResourceAccessDeniedError('Project', projectId);
-    }
-    // 2. Project must have been created by the current user
-    const creator = project.created_by ?? project.createdBy;
-    if (creator && creator !== authContext.userId) {
-      throw new ResourceAccessDeniedError('Project', projectId);
-    }
-  } else {
-    // In organization workspace:
-    const projOrg = project.organization_id ?? project.organizationId;
-    if (projOrg === null || projOrg === undefined) {
-      // Personal project accessed from organization context: only allowed if owned by user
-      const creator = project.created_by ?? project.createdBy;
-      if (creator !== authContext.userId) {
-        throw new ResourceAccessDeniedError('Project', projectId);
-      }
-    } else {
-      // Project belongs to an organization.
-      // Compare like-for-like identifiers to avoid comparing unrelated identifiers (UUID vs Clerk org ID):
-      const projectClerkOrg = project.clerk_organization_id ?? project.clerkOrgId;
-      if (projectClerkOrg && authContext.orgId && projectClerkOrg !== authContext.orgId) {
-        throw new ResourceAccessDeniedError('Project', projectId);
-      }
+  const projOrgId = project.organization_id ?? project.organizationId ?? null;
+  const projClerkOrgId = project.clerk_organization_id ?? project.clerkOrgId ?? null;
+  const projCreator = project.created_by ?? project.createdBy ?? null;
 
-      // If authContext includes an internal organization UUID, compare against internal organization_id
-      const authInternalOrg = (authContext as any).organizationId ?? (authContext as any).internalOrgId;
-      if (authInternalOrg && projOrg && authInternalOrg !== projOrg) {
-        throw new ResourceAccessDeniedError('Project', projectId);
-      }
+  // 1. Personal Workspace Context: only personal projects owned by the signed-in user
+  if (authContext.isPersonalWorkspace || !authContext.orgId) {
+    if (projOrgId !== null || projClerkOrgId !== null) {
+      throw new ResourceAccessDeniedError('Project', projectId);
     }
+    if (!projCreator || projCreator !== authContext.userId) {
+      throw new ResourceAccessDeniedError('Project', projectId);
+    }
+    return { project, authContext };
+  }
+
+  // 2. Organization Workspace Context: require active membership
+  if (authContext.membershipStatus !== 'ACTIVE') {
+    throw new OrgAccessDeniedError(`Access blocked: Membership status is "${authContext.membershipStatus}".`);
+  }
+
+  if (projOrgId === null && projClerkOrgId === null) {
+    // Personal project accessed from an organization context: only allowed if owned by current user
+    if (!projCreator || projCreator !== authContext.userId) {
+      throw new ResourceAccessDeniedError('Project', projectId);
+    }
+    return { project, authContext };
+  }
+
+  // Project belongs to an organization: enforce strict fail-closed organizational match.
+  const authInternalOrg = authContext.internalOrgId ?? (authContext as any).organizationId ?? null;
+
+  if (projClerkOrgId && projClerkOrgId !== authContext.orgId) {
+    throw new ResourceAccessDeniedError('Project', projectId);
+  }
+
+  if (authInternalOrg && projOrgId && projOrgId !== authInternalOrg) {
+    throw new ResourceAccessDeniedError('Project', projectId);
+  }
+
+  const verifiedClerkOrgMatch = Boolean(projClerkOrgId && projClerkOrgId === authContext.orgId);
+  const verifiedInternalOrgMatch = Boolean(
+    projOrgId &&
+      ((authInternalOrg && projOrgId === authInternalOrg) ||
+        (!authInternalOrg && projOrgId === authContext.orgId))
+  );
+
+  if (!verifiedClerkOrgMatch && !verifiedInternalOrgMatch) {
+    throw new ResourceAccessDeniedError('Project', projectId);
   }
 
   return { project, authContext };

@@ -31,16 +31,65 @@ vi.mock('@/services/db', () => ({
   getDeliveryHealth: (...args: any[]) => mockGetDeliveryHealth(...args),
 }));
 
-// Mock Supabase user client for authz organization lookup
+// Mock Supabase user client for authz organization & membership lookup
+let mockMembershipState: {
+  orgFound?: boolean;
+  orgInternalId?: string;
+  membershipFound?: boolean;
+  role?: string;
+  status?: string;
+} = {};
+
 const mockSupabaseClient = {
-  from: vi.fn().mockReturnValue({
-    select: vi.fn().mockReturnValue({
-      eq: vi.fn().mockReturnValue({
-        maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
-      }),
-    }),
-  }),
+  from: vi.fn(),
 };
+
+function setupDefaultSupabaseAuthzMock() {
+  mockSupabaseClient.from.mockImplementation((table: string) => {
+    const filters: Record<string, any> = {};
+    const builder: any = {
+      select: vi.fn().mockImplementation(() => builder),
+      eq: vi.fn().mockImplementation((col: string, val: any) => {
+        filters[col] = val;
+        return builder;
+      }),
+      maybeSingle: vi.fn().mockImplementation(async () => {
+        const session = await mockAuth();
+        if (table === 'organizations') {
+          if (mockMembershipState.orgFound === false || !session?.orgId) {
+            return { data: null, error: null };
+          }
+          return {
+            data: {
+              id: mockMembershipState.orgInternalId || session.orgId,
+              clerk_organization_id: filters.clerk_organization_id || session.orgId,
+            },
+            error: null,
+          };
+        }
+        if (table === 'organization_memberships') {
+          if (mockMembershipState.membershipFound === false || !session?.userId) {
+            return { data: null, error: null };
+          }
+          const rawRole = mockMembershipState.role ?? session.orgRole ?? 'developer';
+          return {
+            data: {
+              id: 'mem-1',
+              organization_id: filters.organization_id || session.orgId,
+              clerk_user_id: filters.clerk_user_id || session.userId,
+              role: rawRole,
+              status: mockMembershipState.status ?? 'active',
+            },
+            error: null,
+          };
+        }
+        return { data: null, error: null };
+      }),
+    };
+    return builder;
+  });
+}
+
 vi.mock('@/lib/supabase', () => ({
   getSupabaseUserClient: () => mockSupabaseClient,
 }));
@@ -65,6 +114,8 @@ describe('Normalized API Routes Authorization & Multi-Tenant Isolation', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    mockMembershipState = {};
+    setupDefaultSupabaseAuthzMock();
   });
 
   // ----------------------------------------------------------------------------

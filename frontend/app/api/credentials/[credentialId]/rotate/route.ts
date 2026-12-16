@@ -5,6 +5,8 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthContext, PolicyManager } from '@/lib/authz';
+import { requireScopedCredentialAccess } from '@/lib/credentials/route-guard';
+import { getActiveVaultKeyVersion } from '@/lib/credentials/crypto';
 import { rotateCredentialRecordKey } from '@/services/db';
 
 export async function POST(
@@ -21,14 +23,17 @@ export async function POST(
       action: 'ROTATE',
     });
 
+    await requireScopedCredentialAccess(authContext, credentialId);
+
     const body = await req.json().catch(() => ({}));
-    const targetKeyVersion = body.targetKeyVersion || 'v1';
+    const targetKeyVersion = body.targetKeyVersion || getActiveVaultKeyVersion();
 
     const rotation = await rotateCredentialRecordKey(
       authContext.clerkToken,
       credentialId,
       targetKeyVersion,
-      authContext.role
+      authContext.role,
+      authContext.userId
     );
 
     return NextResponse.json({

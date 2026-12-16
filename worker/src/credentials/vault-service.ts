@@ -29,6 +29,8 @@ import { KeyManager } from './crypto/key-manager';
 import { ProviderRegistry } from './providers/registry';
 import { CredentialRedactor } from './redactor';
 import { CredentialEventEmitter } from './events';
+import { SupabaseClient } from '@supabase/supabase-js';
+import { createConfiguredSupabaseClient } from '../config';
 
 export class VaultService {
   // In-memory repositories supporting offline tests and runtime caching
@@ -36,10 +38,29 @@ export class VaultService {
   private static secretEnvelopes: Map<string, EncryptedSecretEnvelope> = new Map();
   private static accessLogs: Array<any> = [];
   private static rotations: Array<any> = [];
+  private static supabaseClient: SupabaseClient | null = null;
 
   // Rate limiting tracker
   private static validationAttempts: Map<string, number[]> = new Map();
   private static rotationAttempts: Map<string, number[]> = new Map();
+
+  public static setSupabaseClient(client: SupabaseClient | null): void {
+    this.supabaseClient = client;
+  }
+
+  private static getDbClient(): SupabaseClient | null {
+    if (this.supabaseClient) {
+      return this.supabaseClient;
+    }
+    try {
+      return createConfiguredSupabaseClient({});
+    } catch (err) {
+      if (process.env.NODE_ENV === 'production') {
+        throw err;
+      }
+      return null;
+    }
+  }
 
   /**
    * Resets all in-memory vault state (used between test suites).
@@ -49,6 +70,7 @@ export class VaultService {
     this.secretEnvelopes.clear();
     this.accessLogs = [];
     this.rotations = [];
+    this.supabaseClient = null;
     this.validationAttempts.clear();
     this.rotationAttempts.clear();
   }
@@ -163,7 +185,39 @@ export class VaultService {
     credentialId: string,
     callerOrgId?: string | null
   ): Promise<CredentialMetadata | null> {
-    const record = this.records.get(credentialId);
+    let record = this.records.get(credentialId) || null;
+    if (!record) {
+      const db = this.getDbClient();
+      if (db) {
+        const { data, error } = await db
+          .from('credential_records')
+          .select('*')
+          .eq('id', credentialId)
+          .maybeSingle();
+        if (!error && data) {
+          record = {
+            id: data.id,
+            organizationId: data.organization_id,
+            projectId: data.project_id,
+            provider: data.provider,
+            credentialType: data.credential_type,
+            displayName: data.display_name,
+            status: data.status,
+            scope: data.scope,
+            maskedPreview: data.metadata?.maskedPreview || '--',
+            expiresAt: data.expires_at,
+            lastValidatedAt: data.last_validated_at,
+            lastUsedAt: data.last_used_at,
+            createdBy: data.created_by,
+            createdAt: data.created_at,
+            updatedAt: data.updated_at,
+            version: data.version || 1,
+            keyVersion: data.metadata?.keyVersion || 'v1',
+            metadata: data.metadata || {},
+          };
+        }
+      }
+    }
     if (!record) return null;
 
     if (callerOrgId && record.organizationId && record.organizationId !== callerOrgId) {
@@ -180,7 +234,32 @@ export class VaultService {
     credentialId: string
   ): Promise<EncryptedSecretEnvelope | null> {
     const envelope = this.secretEnvelopes.get(credentialId);
-    return envelope ? { ...envelope } : null;
+    if (envelope) {
+      return { ...envelope };
+    }
+    const db = this.getDbClient();
+    if (!db) {
+      return null;
+    }
+    const { data, error } = await db
+      .from('credential_secrets')
+      .select('id, credential_id, encrypted_data, iv, auth_tag, key_version, algorithm, created_at, updated_at')
+      .eq('credential_id', credentialId)
+      .maybeSingle();
+    if (error || !data) {
+      return null;
+    }
+    return {
+      id: data.id,
+      credentialId: data.credential_id,
+      encryptedData: data.encrypted_data,
+      iv: data.iv,
+      authTag: data.auth_tag,
+      keyVersion: data.key_version,
+      algorithm: data.algorithm,
+      createdAt: data.created_at,
+      updatedAt: data.updated_at,
+    };
   }
 
   /**
@@ -467,12 +546,33 @@ export class VaultService {
     correlationId?: string;
     metadata?: Record<string, any>;
   }): Promise<void> {
+    const sanitizedMetadata = CredentialRedactor.deepSanitize(log.metadata || {});
+    const accessedAt = new Date().toISOString();
     this.accessLogs.push({
       id: `log-${crypto.randomUUID()}`,
       ...log,
-      metadata: CredentialRedactor.deepSanitize(log.metadata || {}),
-      accessedAt: new Date().toISOString(),
+      metadata: sanitizedMetadata,
+      accessedAt,
     });
+    const db = this.getDbClient();
+    if (db) {
+      try {
+        await db.from('credential_access_logs').insert({
+          credential_id: log.credentialId,
+          actor_type: log.actorType,
+          actor_id: log.actorId,
+          service_identity: log.serviceIdentity,
+          purpose: log.purpose,
+          provider: log.provider,
+          result: log.result,
+          correlation_id: log.correlationId || null,
+          metadata: sanitizedMetadata,
+          accessed_at: accessedAt,
+        });
+      } catch {
+        // Non-blocking DB access log telemetry write
+      }
+    }
   }
 
   public static async getAccessLogs(credentialId: string): Promise<any[]> {
@@ -484,10 +584,22 @@ export class VaultService {
   }
 
   public static async touchLastUsed(credentialId: string): Promise<void> {
+    const now = new Date().toISOString();
     const record = this.records.get(credentialId);
     if (record) {
-      record.lastUsedAt = new Date().toISOString();
+      record.lastUsedAt = now;
       this.records.set(credentialId, record);
+    }
+    const db = this.getDbClient();
+    if (db) {
+      try {
+        await db
+          .from('credential_records')
+          .update({ last_used_at: now })
+          .eq('id', credentialId);
+      } catch {
+        // Ignore non-fatal telemetry update
+      }
     }
   }
 

@@ -5,6 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthContext, PolicyManager } from '@/lib/authz';
+import { requireScopedCredentialAccess } from '@/lib/credentials/route-guard';
 import { validateCredentialRecord } from '@/services/db';
 
 export async function POST(
@@ -21,6 +22,7 @@ export async function POST(
       action: 'VALIDATE',
     });
 
+    await requireScopedCredentialAccess(authContext, credentialId);
     const body = await req.json().catch(() => ({}));
     const result = await validateCredentialRecord(authContext.clerkToken, credentialId, body);
 

@@ -5,6 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthContext, PolicyManager } from '@/lib/authz';
+import { requireScopedCredentialAccess } from '@/lib/credentials/route-guard';
 import { revokeCredentialRecord } from '@/services/db';
 
 export async function POST(
@@ -21,6 +22,7 @@ export async function POST(
       action: 'UPDATE',
     });
 
+    await requireScopedCredentialAccess(authContext, credentialId);
     const revoked = await revokeCredentialRecord(authContext.clerkToken, credentialId);
 
     return NextResponse.json({

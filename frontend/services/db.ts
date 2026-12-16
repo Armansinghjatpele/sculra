@@ -3,7 +3,16 @@
 // ==============================================================================
 // Unified query/mutation interfaces extracting tables securely.
 // Utilizes getSupabaseUserClient to verify Clerk token authorization at the DB RLS layer.
-import { getSupabaseUserClient } from '../lib/supabase';
+import { getSupabaseUserClient, getSupabaseServiceClient } from '../lib/supabase';
+import {
+  encryptCredentialSecret,
+  decryptCredentialSecret,
+  rotateCredentialEnvelope,
+  getActiveVaultKeyVersion,
+  hasVaultKey,
+  redactCredentialSecrets,
+} from '../lib/credentials/crypto';
+import { normalizeCampaignDomains } from '../lib/campaigns/domains';
 import {
   Project,
   TestRun,
@@ -205,7 +214,7 @@ export async function getProject(clerkToken: string, id: string) {
   const supabase = getSupabaseUserClient(clerkToken);
   const { data, error } = await supabase
     .from('projects')
-    .select('*, test_runs(id, status, overall_score, created_at, duration_ms), issues(id, status)')
+    .select('*, organizations(clerk_organization_id), test_runs(id, status, overall_score, created_at, duration_ms), issues(id, status)')
     .eq('id', id)
     .maybeSingle();
 
@@ -267,8 +276,11 @@ export async function getProject(clerkToken: string, id: string) {
     ciGatePolicy: data.ci_gate_policy || 'BLOCK_ON_CRITICAL_ISSUE',
     ciWebhookSecret: data.ci_webhook_secret || undefined,
     organization_id: data.organization_id || null,
+    organizationId: data.organization_id || null,
     created_by: data.created_by,
+    createdBy: data.created_by,
     clerk_organization_id: data.organizations?.clerk_organization_id || data.clerk_organization_id || undefined,
+    clerkOrgId: data.organizations?.clerk_organization_id || data.clerk_organization_id || undefined,
     fixAgentPolicy: {
       fixAgentEnabled: !!data.fix_agent_enabled,
       fixAgentMode: data.fix_agent_mode || 'PLAN_ONLY',
@@ -298,37 +310,28 @@ export async function createProject(clerkToken: string, projectData: {
   let internalOrgId: string | null = null;
 
   if (projectData.clerkOrgId) {
-    const { data: org } = await supabase
+    const { data: org, error: orgErr } = await supabase
       .from('organizations')
       .select('id')
       .eq('clerk_organization_id', projectData.clerkOrgId)
       .maybeSingle();
-    if (org) {
-      internalOrgId = org.id;
-    } else {
-      // Auto-provision organization if Clerk org is active but webhook sync is pending
-      const { data: newOrg } = await supabase
-        .from('organizations')
-        .insert({
-          clerk_organization_id: projectData.clerkOrgId,
-          name: `Org ${projectData.clerkOrgId.slice(-6)}`,
-          slug: `org-${projectData.clerkOrgId.slice(-6).toLowerCase()}`,
-        })
-        .select('id')
-        .maybeSingle();
 
-      if (newOrg) {
-        internalOrgId = newOrg.id;
-        await supabase
-          .from('organization_members')
-          .insert({
-            organization_id: newOrg.id,
-            user_id: projectData.clerkUserId,
-            role: 'owner',
-            status: 'active',
-          });
-      }
+    if (orgErr || !org?.id) {
+      throw new Error('Organization workspace is not provisioned or access is denied.');
     }
+
+    const { data: membership, error: membErr } = await supabase
+      .from('organization_memberships')
+      .select('id, status')
+      .eq('organization_id', org.id)
+      .eq('clerk_user_id', projectData.clerkUserId)
+      .maybeSingle();
+
+    if (membErr || !membership || String(membership.status || '').toLowerCase() !== 'active') {
+      throw new Error('Active organization membership is required to create an organization project.');
+    }
+
+    internalOrgId = org.id;
   }
 
   const { data, error } = await supabase
@@ -1472,32 +1475,25 @@ export async function createCampaign(
   const targetUrl = config.targetUrl || project?.url || project?.source_url || '';
   const campaignName = config.name || (project ? `${project.name} — Autonomous QA Campaign` : 'Autonomous QA Campaign');
 
-  const domains = config.enabledDomains || config.domains || [
-    'DISCOVERY',
-    'PRODUCT',
-    'FUNCTIONAL',
-    'JOURNEY',
-    'API',
-    'SECURITY',
-    'ACCESSIBILITY',
-    'VISUAL',
-    'PERFORMANCE',
-    'HISTORICAL',
-    'RELEASE',
-  ];
+  const rawDomains =
+    config.domains !== undefined ? config.domains : config.enabledDomains;
+  const domains = normalizeCampaignDomains(rawDomains, {
+    allowUndefinedDefault: true,
+  });
 
   const configuration = {
+    ...config,
     name: campaignName,
     objective: dbObjective,
     targetUrl,
     domains,
+    enabledDomains: domains,
     targetRole: config.targetRole,
     environment: config.environment || undefined,
     branch: config.branch || undefined,
     commitSha: config.commitSha || config.commitHash,
     adaptiveInsertion: config.adaptiveInsertion !== false,
     minReleaseScoreThreshold: config.minReleaseScoreThreshold ?? 80,
-    ...config,
   };
 
   const budget = config.budget || {
@@ -1762,7 +1758,7 @@ export async function getProjectCIConfig(
       ciTriggerOnPush: true,
       ciTriggerOnPr: true,
       ciGatePolicy: 'BLOCK_ON_CRITICAL_ISSUE' as const,
-      ciWebhookSecret: 'sec_' + Math.random().toString(36).slice(2, 10),
+      ciWebhookSecret: '',
     };
   }
 
@@ -3262,7 +3258,11 @@ export async function getOrganizationMembers(
     .eq('clerk_organization_id', clerkOrgId)
     .maybeSingle();
 
-  const internalOrgId = dbOrg?.id || clerkOrgId;
+  if (!dbOrg?.id) {
+    return [];
+  }
+
+  const internalOrgId = dbOrg.id;
 
   const { data, error } = await supabase
     .from('organization_memberships')
@@ -3305,7 +3305,11 @@ export async function inviteOrganizationMember(
     .eq('clerk_organization_id', clerkOrgId)
     .maybeSingle();
 
-  const internalOrgId = dbOrg?.id || clerkOrgId;
+  if (!dbOrg?.id) {
+    throw new Error('Organization workspace not found or access denied.');
+  }
+
+  const internalOrgId = dbOrg.id;
 
   const newMember: OrganizationMember = {
     id: `mem-${Date.now()}`,
@@ -4316,15 +4320,30 @@ export async function createCredentialRecord(
     secret: string;
     scope?: string;
     expiresAt?: string | null;
+    createdBy?: string | null;
     metadata?: Record<string, any>;
   }
 ): Promise<CredentialRecord> {
+  if (!data.secret || typeof data.secret !== 'string' || !data.secret.trim()) {
+    throw new Error('Credential secret must be a non-empty string.');
+  }
+  if (!data.displayName || typeof data.displayName !== 'string' || !data.displayName.trim()) {
+    throw new Error('Credential display name is required.');
+  }
+
   const maskedPreview = generateMaskedPreview(data.secret, data.credentialType);
+  const activeKeyVersion = getActiveVaultKeyVersion();
+
+  const safeMetadata: Record<string, any> = {};
+  for (const [k, v] of Object.entries(data.metadata || {})) {
+    if (/secret|password|token|apikey|api_key|private/i.test(k)) continue;
+    safeMetadata[k] = typeof v === 'string' ? redactCredentialSecrets(v, data.secret) : v;
+  }
 
   const supabase = getSupabaseUserClient(clerkToken);
   const now = new Date().toISOString();
 
-  const insertPayload = {
+  const insertPayload: Record<string, any> = {
     organization_id: data.organizationId || null,
     project_id: data.projectId || null,
     provider: data.provider,
@@ -4334,11 +4353,14 @@ export async function createCredentialRecord(
     scope: data.scope || 'READ_ONLY',
     expires_at: data.expiresAt || null,
     metadata: {
-      ...(data.metadata || {}),
+      ...safeMetadata,
       maskedPreview,
-      keyVersion: 'v1',
+      keyVersion: activeKeyVersion,
     },
   };
+  if (data.createdBy) {
+    insertPayload.created_by = data.createdBy;
+  }
 
   const { data: created, error } = await supabase
     .from('credential_records')
@@ -4360,15 +4382,75 @@ export async function createCredentialRecord(
       expiresAt: data.expiresAt || null,
       lastValidatedAt: null,
       lastUsedAt: null,
-      createdBy: 'current_user',
+      createdBy: data.createdBy || 'current_user',
       createdAt: now,
       updatedAt: now,
       version: 1,
-      keyVersion: 'v1',
-      metadata: data.metadata || {},
+      keyVersion: activeKeyVersion,
+      metadata: safeMetadata,
     };
     localCredentialRecords.unshift(newRecord);
     return newRecord;
+  }
+
+  if (!created?.id) {
+    throw new Error('Failed to persist credential metadata record.');
+  }
+
+  let serviceClient: ReturnType<typeof getSupabaseServiceClient> | null = null;
+  try {
+    const envelope = encryptCredentialSecret(data.secret, created.id, activeKeyVersion);
+    serviceClient = getSupabaseServiceClient();
+
+    const { error: secretInsertError } = await serviceClient
+      .from('credential_secrets')
+      .insert({
+        credential_id: created.id,
+        encrypted_data: envelope.encryptedData,
+        iv: envelope.iv,
+        auth_tag: envelope.authTag,
+        key_version: envelope.keyVersion,
+        algorithm: envelope.algorithm,
+      });
+
+    if (secretInsertError) {
+      throw new Error(`Secret persistence failed: ${secretInsertError.message}`);
+    }
+
+    // Best-effort creation audit log
+    try {
+      await serviceClient.from('credential_access_logs').insert({
+        credential_id: created.id,
+        actor_type: 'USER',
+        actor_id: created.created_by || data.createdBy || 'system',
+        service_identity: 'CredentialVaultWeb',
+        purpose: 'CREATE_CREDENTIAL',
+        provider: data.provider,
+        result: 'SUCCESS',
+        metadata: { keyVersion: envelope.keyVersion },
+      });
+    } catch {
+      // Do not fail credential creation on non-critical audit log write
+    }
+  } catch (persistErr: any) {
+    // Compensating rollback so no unusable credential_records row without secret remains
+    try {
+      const { error: userDelErr } = await supabase
+        .from('credential_records')
+        .delete()
+        .eq('id', created.id);
+      if (userDelErr && serviceClient) {
+        await serviceClient.from('credential_records').delete().eq('id', created.id);
+      }
+    } catch {
+      // Ignore secondary cleanup error; rethrow sanitized primary failure
+    }
+    const safeMsg = redactCredentialSecrets(persistErr?.message || 'Encrypted secret persistence failed.', data.secret);
+    const wrapped = new Error(safeMsg);
+    if (typeof persistErr?.statusCode === 'number') {
+      (wrapped as any).statusCode = persistErr.statusCode;
+    }
+    throw wrapped;
   }
 
   return {
@@ -4388,7 +4470,7 @@ export async function createCredentialRecord(
     createdAt: created.created_at,
     updatedAt: created.updated_at,
     version: created.version || 1,
-    keyVersion: created.metadata?.keyVersion || 'v1',
+    keyVersion: created.metadata?.keyVersion || activeKeyVersion,
     metadata: created.metadata || {},
   };
 }
@@ -4421,6 +4503,10 @@ export async function updateCredentialRecord(
     .select()
     .single();
 
+  if (error?.code === 'PGRST116') {
+    throw new Error('Credential not found or access denied.');
+  }
+
   if (useFallback(error)) {
     const record = localCredentialRecords.find((r) => r.id === credentialId);
     if (!record) throw new Error('Credential not found');
@@ -4431,6 +4517,10 @@ export async function updateCredentialRecord(
     record.updatedAt = now;
     record.version += 1;
     return { ...record };
+  }
+
+  if (!data) {
+    throw new Error('Credential not found or access denied.');
   }
 
   return {
@@ -4460,66 +4550,383 @@ export async function deleteCredentialRecord(
   credentialId: string
 ): Promise<void> {
   const supabase = getSupabaseUserClient(clerkToken);
-  const { error } = await supabase.from('credential_records').delete().eq('id', credentialId);
+  const deleteQuery: any = supabase
+    .from('credential_records')
+    .delete()
+    .eq('id', credentialId);
+  const { data: deleted, error } =
+    typeof deleteQuery?.select === 'function'
+      ? await deleteQuery.select('id').single()
+      : await deleteQuery;
+
+  if (error?.code === 'PGRST116') {
+    throw new Error('Credential not found or access denied.');
+  }
 
   if (useFallback(error)) {
     const idx = localCredentialRecords.findIndex((r) => r.id === credentialId);
     if (idx !== -1) {
       localCredentialRecords.splice(idx, 1);
     }
+    return;
+  }
+
+  if (!deleted) {
+    throw new Error('Credential not found or access denied.');
   }
 }
 
 export async function validateCredentialRecord(
   clerkToken: string,
   credentialId: string,
-  options?: any
+  _options?: any
 ): Promise<{ valid: boolean; status: string; checkedAt: string; message?: string }> {
+  const supabase = getSupabaseUserClient(clerkToken);
   const now = new Date().toISOString();
-  // Update lastValidatedAt on record
-  const record = localCredentialRecords.find((r) => r.id === credentialId);
-  if (record) {
-    record.lastValidatedAt = now;
-    record.updatedAt = now;
+
+  const { data: record, error } = await supabase
+    .from('credential_records')
+    .select('*')
+    .eq('id', credentialId)
+    .single();
+
+  if (error?.code === 'PGRST116') {
+    throw new Error('Credential not found or access denied.');
   }
 
-  return {
-    valid: true,
-    status: 'ACTIVE',
-    checkedAt: now,
-    message: 'Credential validated successfully against provider.',
-  };
+  if (useFallback(error)) {
+    const localRec = localCredentialRecords.find((r) => r.id === credentialId);
+    if (localRec) {
+      localRec.lastValidatedAt = now;
+      localRec.updatedAt = now;
+    }
+    return {
+      valid: true,
+      status: 'ACTIVE',
+      checkedAt: now,
+      message: 'Credential validated successfully against provider.',
+    };
+  }
+
+  if (!record) {
+    throw new Error('Credential not found or access denied.');
+  }
+
+  const serviceClient = getSupabaseServiceClient();
+
+  if (record.status === 'REVOKED' || record.status === 'EXPIRED') {
+    await serviceClient
+      .from('credential_records')
+      .update({ last_validated_at: now, updated_at: now })
+      .eq('id', credentialId);
+    return {
+      valid: false,
+      status: record.status,
+      checkedAt: now,
+      message: `Credential is ${record.status.toLowerCase()}.`,
+    };
+  }
+
+  if (record.expires_at && new Date(record.expires_at).getTime() <= Date.now()) {
+    await serviceClient
+      .from('credential_records')
+      .update({ status: 'EXPIRED', last_validated_at: now, updated_at: now })
+      .eq('id', credentialId);
+    return {
+      valid: false,
+      status: 'EXPIRED',
+      checkedAt: now,
+      message: 'Credential has expired.',
+    };
+  }
+
+  const { data: secretRow, error: secretErr } = await serviceClient
+    .from('credential_secrets')
+    .select('credential_id, encrypted_data, iv, auth_tag, key_version, algorithm')
+    .eq('credential_id', credentialId)
+    .maybeSingle();
+
+  if (secretErr || !secretRow) {
+    await serviceClient
+      .from('credential_records')
+      .update({ status: 'VALIDATION_FAILED', last_validated_at: now, updated_at: now })
+      .eq('id', credentialId);
+    try {
+      await serviceClient.from('credential_access_logs').insert({
+        credential_id: credentialId,
+        actor_type: 'USER',
+        actor_id: record.created_by || 'system',
+        service_identity: 'CredentialVaultWeb',
+        purpose: 'VALIDATE_CREDENTIAL',
+        provider: record.provider,
+        result: 'FAILED',
+        metadata: { reason: 'missing_encrypted_envelope' },
+      });
+    } catch {
+      // Non-blocking audit telemetry
+    }
+    return {
+      valid: false,
+      status: 'VALIDATION_FAILED',
+      checkedAt: now,
+      message: 'Encrypted credential envelope is missing.',
+    };
+  }
+
+  try {
+    const decrypted = decryptCredentialSecret({
+      credentialId: secretRow.credential_id,
+      encryptedData: secretRow.encrypted_data,
+      iv: secretRow.iv,
+      authTag: secretRow.auth_tag,
+      keyVersion: secretRow.key_version,
+      algorithm: secretRow.algorithm,
+    });
+    if (!decrypted.trim()) {
+      throw new Error('Decrypted secret is empty.');
+    }
+
+    await serviceClient
+      .from('credential_records')
+      .update({ status: 'ACTIVE', last_validated_at: now, updated_at: now })
+      .eq('id', credentialId);
+
+    try {
+      await serviceClient.from('credential_access_logs').insert({
+        credential_id: credentialId,
+        actor_type: 'USER',
+        actor_id: record.created_by || 'system',
+        service_identity: 'CredentialVaultWeb',
+        purpose: 'VALIDATE_CREDENTIAL',
+        provider: record.provider,
+        result: 'SUCCESS',
+        metadata: { keyVersion: secretRow.key_version },
+      });
+    } catch {
+      // Non-blocking audit telemetry
+    }
+
+    return {
+      valid: true,
+      status: 'ACTIVE',
+      checkedAt: now,
+      message: 'Credential envelope decrypted and validated successfully.',
+    };
+  } catch (decryptErr: any) {
+    await serviceClient
+      .from('credential_records')
+      .update({ status: 'VALIDATION_FAILED', last_validated_at: now, updated_at: now })
+      .eq('id', credentialId);
+
+    try {
+      await serviceClient.from('credential_access_logs').insert({
+        credential_id: credentialId,
+        actor_type: 'USER',
+        actor_id: record.created_by || 'system',
+        service_identity: 'CredentialVaultWeb',
+        purpose: 'VALIDATE_CREDENTIAL',
+        provider: record.provider,
+        result: 'FAILED',
+        metadata: { reason: redactCredentialSecrets(decryptErr?.message || 'decryption_failed') },
+      });
+    } catch {
+      // Non-blocking audit telemetry
+    }
+
+    return {
+      valid: false,
+      status: 'VALIDATION_FAILED',
+      checkedAt: now,
+      message: redactCredentialSecrets(decryptErr?.message || 'Credential validation failed.'),
+    };
+  }
 }
 
 export async function rotateCredentialRecordKey(
   clerkToken: string,
   credentialId: string,
   targetKeyVersion: string,
-  userRole?: SculraRole
+  userRole?: SculraRole,
+  initiatedBy?: string | null
 ): Promise<CredentialRotation> {
-  const now = new Date().toISOString();
-  const record = localCredentialRecords.find((r) => r.id === credentialId);
-  const oldKeyVersion = record?.keyVersion || 'v1';
-
-  if (record) {
-    record.keyVersion = targetKeyVersion;
-    record.updatedAt = now;
-    record.version += 1;
+  const normalizedTarget = (targetKeyVersion || '').trim().toLowerCase();
+  if (!normalizedTarget) {
+    throw new Error('Target encryption key version is required.');
   }
 
-  const rotation: CredentialRotation = {
-    id: `rot-${Date.now()}`,
-    credentialId,
-    oldKeyVersion,
-    newKeyVersion: targetKeyVersion,
-    initiatedBy: userRole || 'ADMIN',
-    status: 'COMPLETED',
-    createdAt: now,
-    completedAt: now,
-  };
+  const supabase = getSupabaseUserClient(clerkToken);
+  const now = new Date().toISOString();
 
-  localCredentialRotations.unshift(rotation);
-  return rotation;
+  const { data: record, error } = await supabase
+    .from('credential_records')
+    .select('*')
+    .eq('id', credentialId)
+    .single();
+
+  if (error?.code === 'PGRST116') {
+    throw new Error('Credential not found or access denied.');
+  }
+
+  if (useFallback(error)) {
+    const localRec = localCredentialRecords.find((r) => r.id === credentialId);
+    const oldKeyVersion = localRec?.keyVersion || 'v1';
+
+    if (localRec) {
+      localRec.keyVersion = normalizedTarget;
+      localRec.updatedAt = now;
+      localRec.version += 1;
+    }
+
+    const rotation: CredentialRotation = {
+      id: `rot-${Date.now()}`,
+      credentialId,
+      oldKeyVersion,
+      newKeyVersion: normalizedTarget,
+      initiatedBy: initiatedBy || userRole || 'ADMIN',
+      status: 'COMPLETED',
+      createdAt: now,
+      completedAt: now,
+    };
+
+    localCredentialRotations.unshift(rotation);
+    return rotation;
+  }
+
+  if (!record) {
+    throw new Error('Credential not found or access denied.');
+  }
+
+  if (!hasVaultKey(normalizedTarget)) {
+    throw new Error(`Target encryption key version "${normalizedTarget}" is not configured in server environment.`);
+  }
+
+  const serviceClient = getSupabaseServiceClient();
+  const { data: currentEnvelopeRow, error: envFetchErr } = await serviceClient
+    .from('credential_secrets')
+    .select('id, credential_id, encrypted_data, iv, auth_tag, key_version, algorithm')
+    .eq('credential_id', credentialId)
+    .maybeSingle();
+
+  if (envFetchErr || !currentEnvelopeRow) {
+    throw new Error('Encrypted credential secret envelope not found.');
+  }
+
+  const previousKeyVersion = currentEnvelopeRow.key_version;
+  const previousEnvelopeSnapshot = { ...currentEnvelopeRow };
+  const actor = initiatedBy || userRole || 'ADMIN';
+  const { data: pendingRot, error: rotInsertErr } = await serviceClient
+    .from('credential_rotations')
+    .insert({
+      credential_id: credentialId,
+      old_key_version: previousKeyVersion,
+      new_key_version: normalizedTarget,
+      initiated_by: actor,
+      status: 'PENDING',
+    })
+    .select('*')
+    .single();
+
+  if (rotInsertErr || !pendingRot) {
+    throw new Error(`Failed initiating credential key rotation: ${rotInsertErr?.message || 'unknown error'}`);
+  }
+
+  try {
+    const newEnvelope = rotateCredentialEnvelope(
+      {
+        credentialId: currentEnvelopeRow.credential_id,
+        encryptedData: currentEnvelopeRow.encrypted_data,
+        iv: currentEnvelopeRow.iv,
+        authTag: currentEnvelopeRow.auth_tag,
+        keyVersion: currentEnvelopeRow.key_version,
+        algorithm: currentEnvelopeRow.algorithm,
+      },
+      normalizedTarget
+    );
+
+    const { error: secretUpErr } = await serviceClient
+      .from('credential_secrets')
+      .update({
+        encrypted_data: newEnvelope.encryptedData,
+        iv: newEnvelope.iv,
+        auth_tag: newEnvelope.authTag,
+        key_version: newEnvelope.keyVersion,
+        updated_at: now,
+      })
+      .eq('credential_id', credentialId);
+
+    if (secretUpErr) {
+      throw new Error(`Failed updating encrypted secret envelope: ${secretUpErr.message}`);
+    }
+
+    const { error: recUpErr } = await supabase
+      .from('credential_records')
+      .update({
+        version: (record.version || 1) + 1,
+        updated_at: now,
+        metadata: {
+          ...(record.metadata || {}),
+          keyVersion: newEnvelope.keyVersion,
+        },
+      })
+      .eq('id', credentialId);
+
+    if (recUpErr) {
+      // Restore previous encrypted envelope if metadata update fails
+      await serviceClient
+        .from('credential_secrets')
+        .update({
+          encrypted_data: previousEnvelopeSnapshot.encrypted_data,
+          iv: previousEnvelopeSnapshot.iv,
+          auth_tag: previousEnvelopeSnapshot.auth_tag,
+          key_version: previousEnvelopeSnapshot.key_version,
+          updated_at: now,
+        })
+        .eq('credential_id', credentialId);
+      throw new Error(`Failed updating credential record version: ${recUpErr.message}`);
+    }
+
+    const completedAt = new Date().toISOString();
+    await serviceClient
+      .from('credential_rotations')
+      .update({ status: 'COMPLETED', completed_at: completedAt })
+      .eq('id', pendingRot.id);
+
+    try {
+      await serviceClient.from('credential_access_logs').insert({
+        credential_id: credentialId,
+        actor_type: 'USER',
+        actor_id: actor,
+        service_identity: 'CredentialVaultWeb',
+        purpose: 'KEY_ROTATION',
+        provider: record.provider,
+        result: 'SUCCESS',
+        metadata: { oldKeyVersion: previousKeyVersion, newKeyVersion: normalizedTarget },
+      });
+    } catch {
+      // Non-blocking audit telemetry
+    }
+
+    return {
+      id: pendingRot.id,
+      credentialId,
+      oldKeyVersion: previousKeyVersion,
+      newKeyVersion: normalizedTarget,
+      initiatedBy: actor,
+      status: 'COMPLETED',
+      createdAt: pendingRot.created_at,
+      completedAt,
+    };
+  } catch (err: any) {
+    await serviceClient
+      .from('credential_rotations')
+      .update({
+        status: 'FAILED',
+        failure_code: redactCredentialSecrets(err?.code || err?.message || 'ROTATION_FAILED').slice(0, 120),
+        completed_at: new Date().toISOString(),
+      })
+      .eq('id', pendingRot.id);
+    throw new Error(redactCredentialSecrets(err?.message || 'Credential key rotation failed.'));
+  }
 }
 
 export async function revokeCredentialRecord(
@@ -4533,14 +4940,58 @@ export async function getCredentialRotations(
   clerkToken: string,
   credentialId: string
 ): Promise<CredentialRotation[]> {
-  return localCredentialRotations.filter((r) => r.credentialId === credentialId);
+  const supabase = getSupabaseUserClient(clerkToken);
+  const { data, error } = await supabase
+    .from('credential_rotations')
+    .select('*')
+    .eq('credential_id', credentialId)
+    .order('created_at', { ascending: false });
+
+  if (useFallback(error)) {
+    return localCredentialRotations.filter((r) => r.credentialId === credentialId);
+  }
+
+  return (data || []).map((row: any) => ({
+    id: row.id,
+    credentialId: row.credential_id,
+    oldKeyVersion: row.old_key_version,
+    newKeyVersion: row.new_key_version,
+    initiatedBy: row.initiated_by,
+    status: row.status,
+    failureCode: row.failure_code || undefined,
+    createdAt: row.created_at,
+    completedAt: row.completed_at || undefined,
+  }));
 }
 
 export async function getCredentialAccessLogs(
   clerkToken: string,
   credentialId: string
 ): Promise<CredentialAccessLog[]> {
-  return localCredentialAccessLogs.filter((l) => l.credentialId === credentialId);
+  const supabase = getSupabaseUserClient(clerkToken);
+  const { data, error } = await supabase
+    .from('credential_access_logs')
+    .select('*')
+    .eq('credential_id', credentialId)
+    .order('accessed_at', { ascending: false });
+
+  if (useFallback(error)) {
+    return localCredentialAccessLogs.filter((l) => l.credentialId === credentialId);
+  }
+
+  return (data || []).map((row: any) => ({
+    id: row.id,
+    credentialId: row.credential_id,
+    actorType: row.actor_type,
+    actorId: row.actor_id,
+    serviceIdentity: row.service_identity,
+    purpose: row.purpose,
+    provider: row.provider,
+    result: row.result,
+    correlationId: row.correlation_id || undefined,
+    metadata: row.metadata || {},
+    accessedAt: row.accessed_at,
+  }));
 }
 
 // ==============================================================================

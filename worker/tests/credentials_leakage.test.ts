@@ -159,4 +159,110 @@ describe('Mandatory No Secret Leakage Test', () => {
     const rotations = await VaultService.getRotations(metadata.id);
     expect(JSON.stringify(rotations)).not.toContain(rawSecret);
   });
+
+  it('resolves DB-persisted encrypted credential envelopes via CredentialResolver and fails closed without configured production key', async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevKeyV1 = process.env.SCULRA_VAULT_KEY_V1;
+    try {
+      process.env.SCULRA_VAULT_KEY_V1 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const created = await VaultService.createCredential({
+        organizationId: 'org-db-1',
+        projectId: 'proj-db-1',
+        provider: 'GITHUB',
+        credentialType: 'GITHUB_TOKEN',
+        displayName: 'DB Envelope Test',
+        secret: 'ghp_WorkerDbFallbackSecretValue1234567890',
+        scope: 'READ_ONLY',
+      });
+      const dbEnvelope = await VaultService.getSecretEnvelope(created.id);
+      const dbRecord = await VaultService.getRecord(created.id);
+      expect(dbEnvelope).not.toBeNull();
+      expect(dbRecord).not.toBeNull();
+
+      // Clear in-memory maps and verify VaultService DB client fallback resolves & decrypts identically
+      VaultService.resetVault();
+      const insertedLogs: any[] = [];
+      const mockDb: any = {
+        from: (table: string) => ({
+          select: () => ({
+            eq: (_col: string, val: string) => ({
+              maybeSingle: async () => {
+                if (table === 'credential_records' && val === created.id) {
+                  return {
+                    data: {
+                      id: dbRecord!.id,
+                      organization_id: dbRecord!.organizationId,
+                      project_id: dbRecord!.projectId,
+                      provider: dbRecord!.provider,
+                      credential_type: dbRecord!.credentialType,
+                      display_name: dbRecord!.displayName,
+                      status: dbRecord!.status,
+                      scope: dbRecord!.scope,
+                      expires_at: null,
+                      last_validated_at: null,
+                      last_used_at: null,
+                      created_by: null,
+                      created_at: dbRecord!.createdAt,
+                      updated_at: dbRecord!.updatedAt,
+                      version: 1,
+                      metadata: { maskedPreview: dbRecord!.maskedPreview, keyVersion: dbEnvelope!.keyVersion },
+                    },
+                    error: null,
+                  };
+                }
+                if (table === 'credential_secrets' && val === created.id) {
+                  return {
+                    data: {
+                      id: 'sec-row-1',
+                      credential_id: dbEnvelope!.credentialId,
+                      encrypted_data: dbEnvelope!.encryptedData,
+                      iv: dbEnvelope!.iv,
+                      auth_tag: dbEnvelope!.authTag,
+                      key_version: dbEnvelope!.keyVersion,
+                      algorithm: dbEnvelope!.algorithm,
+                    },
+                    error: null,
+                  };
+                }
+                return { data: null, error: null };
+              },
+            }),
+          }),
+          insert: async (row: any) => {
+            insertedLogs.push({ table, row });
+            return { data: row, error: null };
+          },
+          update: () => ({
+            eq: async () => ({ error: null }),
+          }),
+        }),
+      };
+
+      VaultService.setSupabaseClient(mockDb);
+      const resolution = await CredentialResolver.resolve(
+        { credentialId: created.id, provider: 'GITHUB', scope: 'READ_ONLY' },
+        {
+          organizationId: 'org-db-1',
+          projectId: 'proj-db-1',
+          actor: 'worker-db-test',
+          actorType: 'WORKER',
+          purpose: 'DbResolve',
+        }
+      );
+      expect(resolution.secret).toBe('ghp_WorkerDbFallbackSecretValue1234567890');
+      resolution.dispose();
+      expect(insertedLogs.some((l) => l.table === 'credential_access_logs')).toBe(true);
+
+      // Fail closed in production without key material (never falls back to testSeed)
+      delete process.env.SCULRA_VAULT_KEY_V1;
+      process.env.NODE_ENV = 'production';
+      expect(() => KeyManager.getKey('v1')).toThrow(/not available/i);
+      expect(() => KeyManager.registerKey('v2', 'too-short')).toThrow();
+    } finally {
+      VaultService.resetVault();
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevKeyV1 === undefined) delete process.env.SCULRA_VAULT_KEY_V1;
+      else process.env.SCULRA_VAULT_KEY_V1 = prevKeyV1;
+    }
+  });
 });

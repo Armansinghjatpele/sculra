@@ -5,8 +5,8 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthContext, PERMISSIONS, PolicyManager } from '@/lib/authz';
+import { requireScopedCredentialAccess } from '@/lib/credentials/route-guard';
 import {
-  getCredentialRecord,
   updateCredentialRecord,
   deleteCredentialRecord,
 } from '@/services/db';
@@ -26,22 +26,7 @@ export async function GET(
       );
     }
 
-    const credential = await getCredentialRecord(authContext.clerkToken, credentialId);
-    if (!credential) {
-      return NextResponse.json(
-        { success: false, error: 'Credential not found.' },
-        { status: 404 }
-      );
-    }
-
-    // Tenant check
-    if (credential.organizationId && authContext.orgId && credential.organizationId !== authContext.orgId) {
-      return NextResponse.json(
-        { success: false, error: 'Access denied: credential belongs to a different organization.' },
-        { status: 403 }
-      );
-    }
-
+    const credential = await requireScopedCredentialAccess(authContext, credentialId);
     return NextResponse.json({ success: true, credential });
   } catch (err: any) {
     const status = err.statusCode || 500;
@@ -64,6 +49,8 @@ export async function PATCH(
       callerRole: authContext.role,
       action: 'UPDATE',
     });
+
+    await requireScopedCredentialAccess(authContext, credentialId);
 
     const body = await req.json();
     const updated = await updateCredentialRecord(authContext.clerkToken, credentialId, {
@@ -96,6 +83,7 @@ export async function DELETE(
       action: 'DELETE',
     });
 
+    await requireScopedCredentialAccess(authContext, credentialId);
     await deleteCredentialRecord(authContext.clerkToken, credentialId);
 
     return NextResponse.json({

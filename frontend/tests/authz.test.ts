@@ -286,11 +286,25 @@ describe('Sculra Centralized Authorization Architecture (Frontend)', () => {
       vi.mocked(getProject).mockResolvedValue({
         id: 'proj-1',
         organization_id: 'internal_org_uuid',
+        clerk_organization_id: 'org_tenant_1',
         created_by: 'user_123',
       } as any);
 
       const res = await requireProjectAccess(orgContext, 'proj-1');
       expect(res.project.id).toBe('proj-1');
+    });
+
+    it('should fail closed if project organization identifiers are unverified or mismatched', async () => {
+      const { getProject } = await import('../services/db');
+      vi.mocked(getProject).mockResolvedValue({
+        id: 'proj-unverified',
+        organization_id: 'other_internal_uuid',
+        created_by: 'user_123',
+      } as any);
+
+      await expect(requireProjectAccess(orgContext, 'proj-unverified')).rejects.toThrow(
+        ResourceAccessDeniedError
+      );
     });
   });
 });

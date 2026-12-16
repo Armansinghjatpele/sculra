@@ -8,7 +8,14 @@
 // - Enforces organization multi-tenant isolation and role-based policies.
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthContext, PERMISSIONS, PolicyManager } from '@/lib/authz';
+import {
+  getAuthContext,
+  requireOrganizationMembership,
+  requireProjectAccess,
+  PERMISSIONS,
+  PolicyManager,
+} from '@/lib/authz';
+import { redactCredentialSecrets } from '@/lib/credentials/crypto';
 import {
   getCredentialRecords,
   createCredentialRecord,
@@ -17,6 +24,7 @@ import {
 export async function GET(req: NextRequest) {
   try {
     const authContext = await getAuthContext(req);
+    requireOrganizationMembership(authContext);
 
     if (!authContext.permissions.has(PERMISSIONS.CREDENTIALS_READ)) {
       return NextResponse.json(
@@ -26,10 +34,28 @@ export async function GET(req: NextRequest) {
     }
 
     const { searchParams } = new URL(req.url);
-    const orgId = searchParams.get('orgId') || authContext.orgId || undefined;
-    const projectId = searchParams.get('projectId') || undefined;
+    const requestedOrgId = searchParams.get('orgId');
+    if (
+      requestedOrgId &&
+      requestedOrgId !== authContext.internalOrgId &&
+      requestedOrgId !== authContext.orgId
+    ) {
+      return NextResponse.json(
+        { success: false, error: 'Cross-organization credential lookup is prohibited.' },
+        { status: 403 }
+      );
+    }
 
-    const credentials = await getCredentialRecords(authContext.clerkToken, orgId, projectId);
+    const projectId = searchParams.get('projectId') || undefined;
+    if (projectId) {
+      await requireProjectAccess(authContext, projectId);
+    }
+
+    const credentials = await getCredentialRecords(
+      authContext.clerkToken,
+      authContext.internalOrgId!,
+      projectId
+    );
 
     return NextResponse.json({
       success: true,
@@ -46,8 +72,10 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  let rawSecret: string | null = null;
   try {
     const authContext = await getAuthContext(req);
+    requireOrganizationMembership(authContext);
 
     // Evaluate mutation role requirements (OWNER or ADMIN only)
     PolicyManager.evaluateCredentialMutation({
@@ -67,17 +95,33 @@ export async function POST(req: NextRequest) {
       organizationId,
       metadata,
     } = body;
+    rawSecret = typeof secret === 'string' ? secret : null;
 
-    if (!provider || !credentialType || !displayName || !secret) {
+    if (!provider || !credentialType || !displayName || !secret || typeof secret !== 'string') {
       return NextResponse.json(
         { success: false, error: 'provider, credentialType, displayName, and secret are required.' },
         { status: 400 }
       );
     }
 
-    // Secret is encrypted server-side immediately
+    if (
+      organizationId &&
+      organizationId !== authContext.internalOrgId &&
+      organizationId !== authContext.orgId
+    ) {
+      return NextResponse.json(
+        { success: false, error: 'Cannot create credential for another organization.' },
+        { status: 403 }
+      );
+    }
+
+    if (projectId) {
+      await requireProjectAccess(authContext, projectId);
+    }
+
+    // Secret is encrypted server-side immediately using AES-256-GCM and stored in credential_secrets
     const created = await createCredentialRecord(authContext.clerkToken, {
-      organizationId: organizationId || authContext.orgId || null,
+      organizationId: authContext.internalOrgId!,
       projectId: projectId || null,
       provider,
       credentialType,
@@ -85,6 +129,7 @@ export async function POST(req: NextRequest) {
       secret,
       scope: scope || 'READ_ONLY',
       expiresAt: expiresAt || null,
+      createdBy: authContext.userId,
       metadata: metadata || {},
     });
 
@@ -99,8 +144,12 @@ export async function POST(req: NextRequest) {
     );
   } catch (err: any) {
     const status = err.statusCode || 500;
+    const safeError = redactCredentialSecrets(
+      err?.message || 'Failed storing credential.',
+      rawSecret
+    );
     return NextResponse.json(
-      { success: false, error: err.message || 'Failed storing credential.' },
+      { success: false, error: safeError },
       { status }
     );
   }

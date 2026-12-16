@@ -43,11 +43,18 @@ export function getSupabaseServiceClient() {
     throw new Error('Security Violation: getSupabaseServiceClient must never be executed on the browser client.');
   }
 
-  if (!supabaseUrl || !supabaseServiceKey) {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || supabaseUrl;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || supabaseServiceKey;
+  if (!url || !serviceKey) {
     throw new Error('Supabase service role configurations are missing or not running in a server context.');
   }
 
-  return createClient(supabaseUrl, supabaseServiceKey, {
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || supabaseAnonKey;
+  if (process.env.NODE_ENV === 'production' && anonKey && serviceKey === anonKey) {
+    throw new Error('Security Violation: SUPABASE_SERVICE_ROLE_KEY must not match NEXT_PUBLIC_SUPABASE_ANON_KEY in production.');
+  }
+
+  return createClient(url, serviceKey, {
     auth: {
       persistSession: false,
     },

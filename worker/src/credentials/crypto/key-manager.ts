@@ -42,29 +42,31 @@ export class KeyManager {
     // 2. Check environment variable: SCULRA_VAULT_KEY_<VERSION>
     const envKeyName = `SCULRA_VAULT_KEY_${normalizedVer.toUpperCase()}`;
     const envVal = process.env[envKeyName];
-    if (envVal) {
-      return this.normalizeKeyMaterial(envVal);
+    if (envVal && envVal.trim()) {
+      return this.normalizeKeyMaterial(envVal, envKeyName);
     }
 
     // 3. Check JSON map in SCULRA_VAULT_KEYS
     if (process.env.SCULRA_VAULT_KEYS) {
+      let parsed: Record<string, any> | null = null;
       try {
-        const parsed = JSON.parse(process.env.SCULRA_VAULT_KEYS);
-        if (parsed && typeof parsed === 'object' && parsed[normalizedVer]) {
-          return this.normalizeKeyMaterial(parsed[normalizedVer]);
-        }
+        parsed = JSON.parse(process.env.SCULRA_VAULT_KEYS);
       } catch {
-        // Ignore JSON parse error, fall through
+        throw new CredentialKeyVersionUnavailableError(version);
+      }
+      if (parsed && typeof parsed === 'object' && typeof parsed[normalizedVer] === 'string' && parsed[normalizedVer].trim()) {
+        return this.normalizeKeyMaterial(parsed[normalizedVer], `SCULRA_VAULT_KEYS[${normalizedVer}]`);
       }
     }
 
     // 4. Check fallback SCULRA_VAULT_ENCRYPTION_KEY for 'v1'
-    if (normalizedVer === 'v1' && process.env.SCULRA_VAULT_ENCRYPTION_KEY) {
-      return this.normalizeKeyMaterial(process.env.SCULRA_VAULT_ENCRYPTION_KEY);
+    if (normalizedVer === 'v1' && process.env.SCULRA_VAULT_ENCRYPTION_KEY && process.env.SCULRA_VAULT_ENCRYPTION_KEY.trim()) {
+      return this.normalizeKeyMaterial(process.env.SCULRA_VAULT_ENCRYPTION_KEY, 'SCULRA_VAULT_ENCRYPTION_KEY');
     }
 
-    // 5. In test or development environments, allow a deterministic test key for v1
-    if (process.env.NODE_ENV === 'test' || process.env.NODE_ENV === 'development' || !process.env.NODE_ENV) {
+    // 5. In test or explicit local development environments (never in production or unset NODE_ENV), allow deterministic v1 seed
+    const isLocalTestOrDev = process.env.NODE_ENV === 'test' || process.env.NODE_ENV === 'development';
+    if (isLocalTestOrDev && process.env.SCULRA_REQUIRE_VAULT_KEY !== 'true') {
       if (normalizedVer === 'v1') {
         const testSeed = 'sculra-test-vault-key-seed-v1-deterministic-32b';
         return crypto.createHash('sha256').update(testSeed).digest();
@@ -94,16 +96,25 @@ export class KeyManager {
     return process.env.SCULRA_ACTIVE_KEY_VERSION || CREDENTIAL_POLICY.DEFAULT_KEY_VERSION;
   }
 
-  private static normalizeKeyMaterial(raw: string | Buffer): Buffer {
+  private static normalizeKeyMaterial(raw: string | Buffer, sourceLabel = 'configured key'): Buffer {
     if (Buffer.isBuffer(raw)) {
       if (raw.length === 32) return raw;
+      if (raw.length < 16) {
+        throw new CredentialKeyVersionUnavailableError(sourceLabel);
+      }
       return crypto.createHash('sha256').update(raw).digest();
     }
 
     const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new CredentialKeyVersionUnavailableError(sourceLabel);
+    }
     // 64-char hex string = 32 bytes
     if (trimmed.length === 64 && /^[0-9a-fA-F]{64}$/.test(trimmed)) {
       return Buffer.from(trimmed, 'hex');
+    }
+    if (trimmed.length < 16) {
+      throw new CredentialKeyVersionUnavailableError(sourceLabel);
     }
 
     // Otherwise derive 32-byte key via SHA-256
