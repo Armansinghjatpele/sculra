@@ -14,7 +14,7 @@ import {
   DEFAULT_API_EXECUTION_LIMITS,
   SAFE_AUTO_EXECUTE_METHODS,
 } from './types';
-import { validateTargetUrl } from '../security/ssrf';
+import { validateTargetUrlWithDns } from '../security/ssrf';
 import { normalizeHttpMethod, normalizeEndpointPath, generateEndpointId } from './normalizer';
 import { CancellationToken } from '../types';
 
@@ -30,12 +30,20 @@ export class OpenApiParser {
    */
   async parseFromUrl(
     openApiUrl: string,
-    options: { allowLocalhost?: boolean; cancellationToken?: CancellationToken } = {}
+    options: { allowLocalhost?: boolean; cancellationToken?: CancellationToken; redirectDepth?: number } = {}
   ): Promise<OpenApiDocumentSummary> {
     const parseErrors: string[] = [];
+    const redirectDepth = options.redirectDepth ?? 0;
+    if (redirectDepth > 5) {
+      return {
+        endpointsCount: 0,
+        endpoints: [],
+        parseErrors: ['Redirect depth exceeded maximum allowed hops (5).'],
+      };
+    }
 
-    // 1. SSRF Validation on initial URL
-    const urlValidation = validateTargetUrl(openApiUrl, {
+    // 1. Lexical + DNS Rebinding SSRF Validation on initial URL
+    const urlValidation = await validateTargetUrlWithDns(openApiUrl, {
       allowLocalhost: options.allowLocalhost,
     });
 
@@ -81,7 +89,7 @@ export class OpenApiParser {
         }
 
         const resolvedRedirect = new URL(location, safeUrl).toString();
-        const redirectValidation = validateTargetUrl(resolvedRedirect, {
+        const redirectValidation = await validateTargetUrlWithDns(resolvedRedirect, {
           allowLocalhost: options.allowLocalhost,
         });
 
@@ -93,7 +101,10 @@ export class OpenApiParser {
           };
         }
 
-        return this.parseFromUrl(resolvedRedirect, options);
+        return this.parseFromUrl(resolvedRedirect, {
+          ...options,
+          redirectDepth: redirectDepth + 1,
+        });
       }
 
       if (!response.ok) {

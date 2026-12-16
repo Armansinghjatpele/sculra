@@ -18,9 +18,9 @@ describe('FormLoginEngine & AuthVerifier', () => {
   }, 30000);
 
   afterAll(async () => {
-    if (browser) await browser.close();
+    if (browser) await browser.close().catch(() => {});
     if (server) await server.close();
-  });
+  }, 30000);
 
   it('successfully authenticates with valid credentials in isolated context', async () => {
     const context = await browser.newContext();

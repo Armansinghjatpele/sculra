@@ -16,6 +16,7 @@ import {
 import { resolveResilientLocator } from './selectors';
 import { isDangerousAction, isSensitiveField } from './safety';
 import { validateTargetUrl } from '../security/ssrf';
+import { attachPlaywrightSsrfGuard } from '../security/playwright-guard';
 import { isSameOrigin } from '../discoveryUtils';
 import { WorkerLogger } from '../logger';
 import {
@@ -88,6 +89,9 @@ export class JourneyExecutor {
         viewport: { width: viewport.width, height: viewport.height },
         userAgent: 'Sculra-Deterministic-Journey-Engine/1.0',
         ignoreHTTPSErrors: false,
+      });
+      await attachPlaywrightSsrfGuard(context, {
+        allowLocalhost: Boolean(this.options.allowLocalhost),
       });
 
       page = await context.newPage();

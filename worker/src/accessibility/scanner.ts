@@ -37,6 +37,7 @@ import { WorkerLogger } from '../logger';
 import { ApplicationMap, CancellationToken } from '../types';
 import { ProductModel } from '../product/types';
 import { BugObservation } from '../issues/types';
+import { attachPlaywrightSsrfGuard } from '../security/playwright-guard';
 
 export interface ScanAccessibilityOptions {
   testRunId: string;
@@ -115,6 +116,7 @@ export class AccessibilityScanner {
             viewport: { width: 1440, height: 900 },
             userAgent: 'Sculra-Autonomous-Accessibility-Engine/1.0',
           });
+          await attachPlaywrightSsrfGuard(ctx, { allowLocalhost: Boolean(options.allowLocalhost) });
           localPage = await ctx.newPage();
           localPage.setDefaultNavigationTimeout(this.policy.timeoutMs);
           await localPage.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: this.policy.timeoutMs });

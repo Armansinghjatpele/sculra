@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { validateTargetUrl, isPrivateOrBlockedHost } from '../src/security';
+import { validateTargetUrl, validateTargetUrlWithDns, isPrivateOrBlockedHost } from '../src/security';
 
 describe('Worker SSRF & Security Validation', () => {
   describe('isPrivateOrBlockedHost', () => {
@@ -66,9 +66,32 @@ describe('Worker SSRF & Security Validation', () => {
       expect(validateTargetUrl('http://169.254.169.254/latest/meta-data').valid).toBe(false);
     });
 
-    it('should allow localhost if explicitly enabled in test mode', () => {
+    it('should allow localhost if explicitly enabled in test mode while still blocking metadata/private LAN', () => {
       const res = validateTargetUrl('http://localhost:3000', { allowLocalhost: true });
       expect(res.valid).toBe(true);
+      expect(validateTargetUrl('http://169.254.169.254/latest/meta-data', { allowLocalhost: true }).valid).toBe(false);
+      expect(validateTargetUrl('http://10.0.0.1:8080', { allowLocalhost: true }).valid).toBe(false);
+      expect(validateTargetUrl('https://db.enterprise.internal/admin', { allowLocalhost: true }).valid).toBe(false);
+      expect(isPrivateOrBlockedHost('100.64.0.1')).toBe(true);
+      expect(isPrivateOrBlockedHost('service.enterprise.internal')).toBe(true);
+    });
+
+    it('validateTargetUrlWithDns blocks hostnames resolving to private, loopback, CGNAT, or metadata IPs', async () => {
+      const blockedRebind = await validateTargetUrlWithDns('https://rebind.attacker.example/hook', {
+        dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
+      });
+      expect(blockedRebind.valid).toBe(false);
+      expect(blockedRebind.error).toMatch(/DNS rebinding SSRF blocked/i);
+
+      const blockedCgnat = await validateTargetUrlWithDns('https://cgnat.attacker.example', {
+        dnsLookup: async () => [{ address: '100.64.10.2', family: 4 }],
+      });
+      expect(blockedCgnat.valid).toBe(false);
+
+      const allowedPublic = await validateTargetUrlWithDns('https://public.sculra.example', {
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      });
+      expect(allowedPublic.valid).toBe(true);
     });
   });
 });

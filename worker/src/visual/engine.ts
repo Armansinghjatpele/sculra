@@ -23,6 +23,7 @@ import { CancellationToken, DiscoveredPage } from '../types';
 import { BugObservation } from '../issues/types';
 import { computeBugFingerprint } from '../issues/fingerprint';
 import { sanitizeUrl } from '../issues/network';
+import { attachPlaywrightSsrfGuard, resolveSafeAllowLocalhost } from '../security/playwright-guard';
 
 export class ResponsiveVisualEngine {
   private browser: Browser;
@@ -104,6 +105,12 @@ export class ResponsiveVisualEngine {
           hasTouch: vp.hasTouch || false,
           userAgent: vp.userAgent || 'Sculra-Visual-QA-Engine/1.0',
           ignoreHTTPSErrors: false,
+        });
+        await attachPlaywrightSsrfGuard(context, {
+          allowLocalhost: resolveSafeAllowLocalhost(
+            (this.options as any)?.allowLocalhost,
+            targetUrl
+          ),
         });
 
         const activePage = await context.newPage();

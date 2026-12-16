@@ -22,6 +22,7 @@ import {
 } from './types';
 import { normalizeUrl, isSameOrigin } from './discoveryUtils';
 import { validateTargetUrl } from './security/ssrf';
+import { attachPlaywrightSsrfGuard } from './security/playwright-guard';
 import { WorkerLogger } from './logger';
 
 export interface DiscoveryOptions {
@@ -94,6 +95,7 @@ export class ApplicationDiscovery {
         userAgent: 'Sculra-Autonomous-Discovery-Engine/1.0',
         ignoreHTTPSErrors: false,
       }));
+      await attachPlaywrightSsrfGuard(context, { allowLocalhost: this.allowLocalhost });
 
       page = await context.newPage();
       page.setDefaultNavigationTimeout(15000);

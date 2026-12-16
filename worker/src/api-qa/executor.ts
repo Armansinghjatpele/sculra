@@ -12,7 +12,7 @@ import {
   SAFE_AUTO_EXECUTE_METHODS,
   ApiHttpMethod,
 } from './types';
-import { validateTargetUrl } from '../security/ssrf';
+import { validateTargetUrlWithDns } from '../security/ssrf';
 import { AuthRedaction } from '../auth/redaction';
 import { CancellationToken } from '../types';
 import { WorkerLogger } from '../logger';
@@ -121,8 +121,8 @@ export class ApiExecutor {
       );
     }
 
-    // 2. Initial SSRF Validation
-    const urlCheck = validateTargetUrl(request.url, { allowLocalhost: this.allowLocalhost });
+    // 2. Initial Lexical + DNS Rebinding SSRF Validation
+    const urlCheck = await validateTargetUrlWithDns(request.url, { allowLocalhost: this.allowLocalhost });
     if (!urlCheck.valid) {
       return this.createErrorObservation(
         request,
@@ -248,7 +248,7 @@ export class ApiExecutor {
           }
 
           const nextUrl = new URL(location, currentUrl).toString();
-          const nextUrlCheck = validateTargetUrl(nextUrl, { allowLocalhost: this.allowLocalhost });
+          const nextUrlCheck = await validateTargetUrlWithDns(nextUrl, { allowLocalhost: this.allowLocalhost });
           if (!nextUrlCheck.valid) {
             return this.createErrorObservation(
               request,

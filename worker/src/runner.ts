@@ -15,7 +15,8 @@ import {
   ApplicationMap,
 } from './types';
 import {
-  validateTargetUrl,
+  validateTargetUrlWithDns,
+  attachPlaywrightSsrfGuard,
   SecurityScanner,
   SecurityScanResult,
   SecurityFinding,
@@ -118,8 +119,8 @@ export class BrowserRunner {
     const startTime = Date.now();
     this.logger.log('test_run_started', { targetUrl });
 
-    // 1. SSRF & Protocol Security Check
-    const validation = validateTargetUrl(targetUrl, {
+    // 1. SSRF, DNS Rebinding & Protocol Security Check
+    const validation = await validateTargetUrlWithDns(targetUrl, {
       allowLocalhost: this.options.allowLocalhost,
     });
 
@@ -222,6 +223,9 @@ export class BrowserRunner {
         viewport: this.options.viewport,
         userAgent: 'Sculra-Autonomous-QA-Engine/1.0',
         ignoreHTTPSErrors: false,
+      });
+      await attachPlaywrightSsrfGuard(context, {
+        allowLocalhost: Boolean(this.options.allowLocalhost),
       });
 
       page = await context.newPage();
@@ -587,6 +591,9 @@ export class BrowserRunner {
                 userAgent: 'Sculra-Autonomous-QA-Engine/1.0',
                 ignoreHTTPSErrors: false,
               });
+              await attachPlaywrightSsrfGuard(authContext, {
+                allowLocalhost: Boolean(this.options.allowLocalhost),
+              });
 
               // 1. Authenticate Identity
               const session = await FormLoginEngine.login(
@@ -814,6 +821,9 @@ export class BrowserRunner {
             perfContext = await browser.newContext({
               viewport: this.options.viewport,
               userAgent: 'Sculra-Autonomous-QA-Engine/1.0',
+            });
+            await attachPlaywrightSsrfGuard(perfContext, {
+              allowLocalhost: Boolean(this.options.allowLocalhost),
             });
             perfPage = await perfContext.newPage();
             perfPage.setDefaultNavigationTimeout(this.options.navigationTimeoutMs || 15000);

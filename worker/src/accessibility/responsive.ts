@@ -8,6 +8,7 @@ import { AccessibilityPolicyConfig, DEFAULT_ACCESSIBILITY_POLICY } from './polic
 import { TouchTargetEvaluator } from './touch-targets';
 import { TextScalingEvaluator } from './text-scaling';
 import { TouchTargetResult, TextScalingResult } from './types';
+import { attachPlaywrightSsrfGuard, resolveSafeAllowLocalhost } from '../security/playwright-guard';
 
 export class ResponsiveAccessibilityEngine {
   private policy: AccessibilityPolicyConfig;
@@ -21,7 +22,8 @@ export class ResponsiveAccessibilityEngine {
    */
   public async evaluateResponsiveAccessibility(
     browser: Browser,
-    pageUrl: string
+    pageUrl: string,
+    options: { allowLocalhost?: boolean } = {}
   ): Promise<{
     touchTargetResults: TouchTargetResult[];
     textScalingResults: TextScalingResult[];
@@ -39,6 +41,9 @@ export class ResponsiveAccessibilityEngine {
         ctx = await browser.newContext({
           viewport: { width: vp.width, height: vp.height },
           userAgent: 'Sculra-Autonomous-Accessibility-Engine/1.0',
+        });
+        await attachPlaywrightSsrfGuard(ctx, {
+          allowLocalhost: resolveSafeAllowLocalhost(options.allowLocalhost, pageUrl),
         });
         page = await ctx.newPage();
         page.setDefaultNavigationTimeout(this.policy.timeoutMs);

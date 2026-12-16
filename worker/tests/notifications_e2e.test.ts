@@ -83,7 +83,7 @@ describe('Prompt 40: End-to-End Enterprise Notification & Incident Flow', () => 
     // --------------------------------------------------------------------------
     const webhookEndpoint: WebhookEndpointConfig = {
       id: 'ep-e2e-webhook',
-      url: 'https://pager.enterprise.internal/webhook',
+      url: 'https://pager.example.com/webhook',
       secret: 'whsec_E2ESecretKey1234567890abcdef',
       events: ['CAMPAIGN_FAILED', 'REGRESSION_DETECTED'],
     };

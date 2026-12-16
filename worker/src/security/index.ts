@@ -4,6 +4,7 @@
 
 export * from './types';
 export * from './ssrf';
+export * from './playwright-guard';
 export * from './policy';
 export * from './discovery';
 export * from './headers';
