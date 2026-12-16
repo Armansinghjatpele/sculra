@@ -4,44 +4,27 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import {
-  getProject,
-  getProjectSourceSnapshots,
-} from '@/services/db';
+import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getProjectSource, getProjectSourceSnapshots } from '@/services/db';
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string; sourceId: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized. Sign in required.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Session token expired or missing.' },
-        { status: 401 }
-      );
-    }
-
     const { id, sourceId } = await params;
-    const project = await getProject(token, id);
-    if (!project) {
+    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.SOURCES_READ);
+
+    const source = await getProjectSource(authContext.clerkToken, sourceId);
+    if (!source || source.projectId !== id) {
       return NextResponse.json(
-        { success: false, error: 'Project not found or access denied.' },
+        { success: false, error: 'Source not found.' },
         { status: 404 }
       );
     }
 
-    const snapshots = await getProjectSourceSnapshots(token, sourceId);
+    const snapshots = await getProjectSourceSnapshots(authContext.clerkToken, sourceId);
 
     return NextResponse.json({
       success: true,
@@ -49,11 +32,7 @@ export async function GET(
       snapshots,
       count: snapshots.length,
     });
-  } catch (err: any) {
-    console.error('[API Source Snapshots GET Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching source snapshots.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching source snapshots.', 'API Source Snapshots GET Error');
   }
 }

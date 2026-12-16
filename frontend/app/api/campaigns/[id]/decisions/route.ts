@@ -4,33 +4,30 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import { getCampaignAutonomousDecisions } from '@/services/db';
+import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getCampaign, getCampaignAutonomousDecisions } from '@/services/db';
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized user access. Please sign in.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Failed retrieving session authentication token.' },
-        { status: 401 }
-      );
-    }
+    const authContext = await getAuthContext(req);
+    requirePermission(authContext, PERMISSIONS.CAMPAIGNS_READ);
 
     const { id } = await params;
-    const decisions = await getCampaignAutonomousDecisions(token, id);
+    const campaign = await getCampaign(authContext.clerkToken, id);
+    if (!campaign) {
+      return NextResponse.json(
+        { success: false, error: 'Campaign not found or access denied.' },
+        { status: 404 }
+      );
+    }
+
+    await requireProjectPermission(req, campaign.projectId, PERMISSIONS.CAMPAIGNS_READ);
+
+    const decisions = await getCampaignAutonomousDecisions(authContext.clerkToken, id);
 
     return NextResponse.json({
       success: true,
@@ -38,11 +35,7 @@ export async function GET(
       count: decisions.length,
       decisions,
     });
-  } catch (err: any) {
-    console.error('[API Campaigns/[id]/decisions GET Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching campaign decisions.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching campaign decisions.', 'API Campaigns/[id]/decisions GET Error');
   }
 }

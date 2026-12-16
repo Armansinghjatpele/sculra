@@ -11,7 +11,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
-import { getSupabaseServiceClient } from '@/lib/supabase';
+import { getSupabaseUserClient } from '@/lib/supabase';
 import { SignalNormalizer } from '../../../../../../worker/src/signals/normalizer';
 import { DeploymentCorrelationEngine, DeploymentCandidate } from '../../../../../../worker/src/signals/correlation-engine';
 import { QAFeedbackEngine } from '../../../../../../worker/src/signals/qa-feedback-engine';
@@ -30,7 +30,7 @@ export async function GET(
     const signalType = searchParams.get('signalType');
     const deploymentId = searchParams.get('deploymentId');
 
-    const supabase = getSupabaseServiceClient();
+    const supabase = getSupabaseUserClient(authContext.clerkToken);
     if (!supabase) {
       return NextResponse.json({ success: true, signals: [], count: 0 });
     }
@@ -76,7 +76,7 @@ export async function POST(
 ) {
   try {
     const { id } = await params;
-    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.SIGNALS_INGEST);
+    const { authContext, project } = await requireProjectPermission(req, id, PERMISSIONS.SIGNALS_INGEST);
 
     const body = await req.json();
     if (!body || typeof body !== 'object') {
@@ -86,14 +86,22 @@ export async function POST(
       );
     }
 
+    const organizationId = project.organization_id ?? project.organizationId ?? null;
+    if (body.organizationId !== undefined && body.organizationId !== null && body.organizationId !== organizationId) {
+      return NextResponse.json(
+        { success: false, error: 'Cross-organization spoofing is not permitted.' },
+        { status: 403 }
+      );
+    }
+
     const normalized = SignalNormalizer.normalize({
       ...body,
       projectId: id,
-      organizationId: authContext.orgId || body.organizationId || null,
+      organizationId,
       provider: body.provider || 'MANUAL',
     });
 
-    const supabase = getSupabaseServiceClient();
+    const supabase = getSupabaseUserClient(authContext.clerkToken);
 
     // Look up candidate deployments for correlation
     let candidateDeployments: DeploymentCandidate[] = [];
@@ -120,7 +128,7 @@ export async function POST(
         }));
       }
 
-      await supabase.from('production_signals').insert({
+      const { error: insertSigErr } = await supabase.from('production_signals').insert({
         id: normalized.id,
         organization_id: normalized.organizationId,
         project_id: normalized.projectId,
@@ -149,6 +157,13 @@ export async function POST(
         created_at: normalized.createdAt,
         updated_at: normalized.updatedAt,
       });
+
+      if (insertSigErr) {
+        return NextResponse.json(
+          { success: false, error: insertSigErr.message },
+          { status: 400 }
+        );
+      }
     }
 
     const correlation = DeploymentCorrelationEngine.correlate(normalized, candidateDeployments);
@@ -171,7 +186,7 @@ export async function POST(
       if (correlation.deploymentId) {
         const memoryRecord = QAFeedbackEngine.buildRecord({
           projectId: id,
-          organizationId: authContext.orgId,
+          organizationId,
           entityType: 'DEPLOYMENT_PRODUCTION_SIGNAL',
           entityId: correlation.deploymentId,
           relationshipType: correlation.correlationState === 'EXACT_MATCH'

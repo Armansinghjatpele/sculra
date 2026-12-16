@@ -10,7 +10,8 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
-import { getSupabaseServiceClient } from '@/lib/supabase';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getSupabaseUserClient } from '@/lib/supabase';
 import { PostReleaseOrchestrator } from '../../../../../../../../worker/src/signals/post-release-orchestrator';
 
 export async function GET(
@@ -19,9 +20,9 @@ export async function GET(
 ) {
   try {
     const { id, deploymentId } = await params;
-    await requireProjectPermission(req, id, PERMISSIONS.DEPLOYMENTS_READ);
+    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.DEPLOYMENTS_READ);
 
-    const supabase = getSupabaseServiceClient();
+    const supabase = getSupabaseUserClient(authContext.clerkToken);
     if (!supabase) {
       return NextResponse.json(
         { success: false, error: 'Database service unavailable.' },
@@ -44,10 +45,11 @@ export async function GET(
       );
     }
 
-    // 2. Fetch correlated signals
+    // 2. Fetch correlated signals (strictly project-scoped)
     const { data: correlations } = await supabase
       .from('signal_correlations')
       .select('*, production_signals(*)')
+      .eq('project_id', id)
       .eq('deployment_id', deploymentId)
       .order('evaluated_at', { ascending: false });
 
@@ -55,6 +57,7 @@ export async function GET(
     const { data: directSignals } = await supabase
       .from('production_signals')
       .select('*')
+      .eq('project_id', id)
       .eq('deployment_id', deploymentId)
       .order('last_observed_at', { ascending: false });
 
@@ -73,6 +76,7 @@ export async function GET(
     const { data: verifications } = await supabase
       .from('post_release_verifications')
       .select('*')
+      .eq('project_id', id)
       .eq('deployment_id', deploymentId)
       .order('created_at', { ascending: false });
 
@@ -117,11 +121,7 @@ export async function GET(
       correlations: correlations || [],
       verifications: verifications || [],
     });
-  } catch (err: any) {
-    const status = err.statusCode || 500;
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching post-release intelligence.', code: err.code },
-      { status }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching post-release intelligence.', 'API Post-Release GET Error');
   }
 }

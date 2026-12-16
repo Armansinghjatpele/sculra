@@ -1,28 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import { getProject, createTestRun, getTestRuns } from '@/services/db';
-import { validateTestUrl } from '../../../../shared/utils/security';
+import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { createTestRun, getTestRuns } from '@/services/db';
+import { validateServerUrlWithDns } from '@/lib/security/url-ssrf';
 
 export async function POST(req: NextRequest) {
   try {
-    const { userId, orgId, getToken } = await auth();
-
-    // 1. Authenticate Clerk user
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized user access. Please sign in.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Failed retrieving session authentication token.' },
-        { status: 401 }
-      );
-    }
-
     const body = await req.json().catch(() => ({}));
     const { projectId } = body;
 
@@ -33,16 +16,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 2. Verify project ownership & access via multi-tenant RLS query
-    const project = await getProject(token, projectId);
-    if (!project) {
-      return NextResponse.json(
-        { success: false, error: 'Project not found or access denied in this workspace scope.' },
-        { status: 404 }
-      );
-    }
+    // 1. Authenticate user, validate org membership & project access, and check TESTS_RUN RBAC
+    const { authContext, project } = await requireProjectPermission(
+      req,
+      projectId,
+      PERMISSIONS.TESTS_RUN
+    );
 
-    // 3. Verify project is testable
+    // 2. Verify project is testable
     if (project.type !== 'website' && project.type !== 'api') {
       return NextResponse.json(
         {
@@ -61,8 +42,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Validate URL against SSRF and protocol policies
-    const urlValidation = validateTestUrl(targetUrl, {
+    // Validate URL against SSRF, DNS rebinding, and protocol policies
+    const urlValidation = await validateServerUrlWithDns(targetUrl, {
       allowLocalhost: process.env.NODE_ENV === 'development',
     });
 
@@ -73,8 +54,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Duplicate Run Protection: Prevent rapid double-clicking / duplicate in-flight runs
-    const existingRuns = await getTestRuns(token, orgId);
+    // 3. Duplicate Run Protection: Prevent rapid double-clicking / duplicate in-flight runs
+    const existingRuns = await getTestRuns(authContext.clerkToken, authContext.orgId);
     const activeRun = existingRuns.find(
       (r) =>
         r.projectId === projectId &&
@@ -92,15 +73,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 5. Create test_run record (Derived auth context: created_by and organization_id)
-    const testRun = await createTestRun(token, {
+    // 4. Create test_run record (Derived auth context: created_by and organization_id)
+    const testRun = await createTestRun(authContext.clerkToken, {
       projectId,
-      clerkUserId: userId,
-      clerkOrgId: orgId,
+      clerkUserId: authContext.userId,
+      clerkOrgId: authContext.orgId,
       triggerType: 'manual',
     });
 
-    // 6. Return test run ID immediately to client without blocking
+    // 5. Return test run ID immediately to client without blocking
     return NextResponse.json(
       {
         success: true,
@@ -110,11 +91,7 @@ export async function POST(req: NextRequest) {
       { status: 201 }
     );
 
-  } catch (err: any) {
-    console.error('[API /api/test-runs Exception]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Internal error creating test run' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Internal error creating test run', 'API /api/test-runs Exception');
   }
 }

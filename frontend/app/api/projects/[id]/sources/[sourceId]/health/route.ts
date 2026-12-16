@@ -4,9 +4,9 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
+import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import {
-  getProject,
   getProjectSource,
   getProjectSourceHealth,
   validateProjectSource,
@@ -17,33 +17,18 @@ export async function GET(
   { params }: { params: Promise<{ id: string; sourceId: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized. Sign in required.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Session token expired or missing.' },
-        { status: 401 }
-      );
-    }
-
     const { id, sourceId } = await params;
-    const project = await getProject(token, id);
-    if (!project) {
+    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.SOURCES_READ);
+
+    const source = await getProjectSource(authContext.clerkToken, sourceId);
+    if (!source || source.projectId !== id) {
       return NextResponse.json(
-        { success: false, error: 'Project not found or access denied.' },
+        { success: false, error: 'Source not found.' },
         { status: 404 }
       );
     }
 
-    const healthHistory = await getProjectSourceHealth(token, sourceId);
+    const healthHistory = await getProjectSourceHealth(authContext.clerkToken, sourceId);
 
     return NextResponse.json({
       success: true,
@@ -51,12 +36,8 @@ export async function GET(
       healthHistory,
       latest: healthHistory[0] || null,
     });
-  } catch (err: any) {
-    console.error('[API Source Health GET Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching health history.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching health history.', 'API Source Health GET Error');
   }
 }
 
@@ -65,33 +46,10 @@ export async function POST(
   { params }: { params: Promise<{ id: string; sourceId: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized. Sign in required.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Session token expired or missing.' },
-        { status: 401 }
-      );
-    }
-
     const { id, sourceId } = await params;
-    const project = await getProject(token, id);
-    if (!project) {
-      return NextResponse.json(
-        { success: false, error: 'Project not found or access denied.' },
-        { status: 404 }
-      );
-    }
+    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.SOURCES_VALIDATE);
 
-    const source = await getProjectSource(token, sourceId);
+    const source = await getProjectSource(authContext.clerkToken, sourceId);
     if (!source || source.projectId !== id) {
       return NextResponse.json(
         { success: false, error: 'Source not found.' },
@@ -101,7 +59,7 @@ export async function POST(
 
     // Trigger fresh check
     const validation = await validateProjectSource(
-      token,
+      authContext.clerkToken,
       source.type,
       source.locator,
       source.configuration
@@ -123,11 +81,7 @@ export async function POST(
       success: true,
       observation: newObservation,
     });
-  } catch (err: any) {
-    console.error('[API Source Health POST Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed executing health check.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed executing health check.', 'API Source Health POST Error');
   }
 }

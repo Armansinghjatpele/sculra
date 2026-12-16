@@ -4,59 +4,46 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import { getProject } from '@/services/db';
-import { getSupabaseServiceClient } from '@/lib/supabase';
+import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getSupabaseUserClient } from '@/lib/supabase';
 import { ReleaseGateApprovalManager } from '../../../../../../../../worker/src/release/human-approval';
+
+const ALLOWED_OVERRIDE_DECISIONS = new Set(['PASS', 'BLOCK', 'REVIEW']);
 
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string; releaseId: string }> }
 ) {
   try {
-    const { userId, getToken, orgRole } = await auth();
-    if (!userId) {
-      return NextResponse.json({ success: false, error: 'Unauthorized.' }, { status: 401 });
-    }
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json({ success: false, error: 'Session token expired.' }, { status: 401 });
-    }
-
     const { id, releaseId } = await params;
-    const project = await getProject(token, id);
-    if (!project) {
-      return NextResponse.json({ success: false, error: 'Project not found.' }, { status: 404 });
-    }
+    const { authContext, project } = await requireProjectPermission(
+      req,
+      id,
+      PERMISSIONS.RELEASE_GATES_OVERRIDE
+    );
 
-    // Role Permission Check: Only Owner or Admin can override release gates
-    const isOwnerOrAdmin =
-      orgRole === 'org:admin' ||
-      orgRole === 'admin' ||
-      orgRole === 'owner' ||
-      project.createdBy === userId;
+    const body = await req.json().catch(() => ({}));
+    const { reason, overrideDecision = 'PASS' } = body;
 
-    if (!isOwnerOrAdmin) {
+    if (!ALLOWED_OVERRIDE_DECISIONS.has(String(overrideDecision))) {
       return NextResponse.json(
-        {
-          success: false,
-          error: "Forbidden. Explicit 'release.gates.override' permission required (Owner or Admin role required).",
-        },
-        { status: 403 }
+        { success: false, error: 'Invalid overrideDecision. Must be PASS, BLOCK, or REVIEW.' },
+        { status: 400 }
       );
     }
 
-    const body = await req.json();
-    const { reason, overrideDecision = 'PASS' } = body;
-
-    if (!reason || reason.trim().length < 5) {
+    if (!reason || typeof reason !== 'string' || reason.trim().length < 5) {
       return NextResponse.json(
         { success: false, error: 'A detailed justification reason (min 5 characters) is required for override.' },
         { status: 400 }
       );
     }
 
-    const supabase = getSupabaseServiceClient();
+    const supabase = getSupabaseUserClient(authContext.clerkToken);
+    if (!supabase) {
+      return NextResponse.json({ success: false, error: 'Database service unavailable.' }, { status: 503 });
+    }
 
     // Fetch latest gate decision for release
     const { data: decisionRow } = await supabase
@@ -74,6 +61,7 @@ export async function POST(
       );
     }
 
+    const organizationId = project.organization_id ?? project.organizationId ?? null;
     const { overrideRecord, updatedDecision } = ReleaseGateApprovalManager.processOverride({
       decision: {
         id: decisionRow.id,
@@ -92,31 +80,35 @@ export async function POST(
         evaluatedBy: decisionRow.evaluated_by,
         source: decisionRow.source,
       },
-      organizationId: project.organizationId || null,
-      actorId: userId,
-      actorRole: orgRole || 'admin',
+      organizationId,
+      actorId: authContext.userId,
+      actorRole: authContext.role,
       overrideDecision,
-      reason,
+      reason: reason.trim(),
       hasOverridePermission: true,
     });
 
     // Update Decision
-    await supabase
+    const { error: updateError } = await supabase
       .from('release_gate_decisions')
       .update({
         decision: updatedDecision.decision,
         evaluated_by: updatedDecision.evaluatedBy,
         evaluated_at: updatedDecision.evaluatedAt,
       })
-      .eq('id', updatedDecision.id);
+      .eq('id', updatedDecision.id)
+      .eq('project_id', id);
+
+    if (updateError) {
+      return NextResponse.json({ success: false, error: updateError.message }, { status: 400 });
+    }
 
     return NextResponse.json({
       success: true,
       override: overrideRecord,
       decision: updatedDecision,
     });
-  } catch (err: any) {
-    console.error('[API Release Override Error]:', err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed overriding release gate.', 'API Release Override Error');
   }
 }

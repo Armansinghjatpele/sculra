@@ -4,9 +4,9 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import { getProject } from '@/services/db';
-import { getSupabaseServiceClient } from '@/lib/supabase';
+import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getSupabaseUserClient } from '@/lib/supabase';
 import { ReleaseGateApprovalManager } from '../../../../../../../../worker/src/release/human-approval';
 
 export async function POST(
@@ -14,25 +14,20 @@ export async function POST(
   { params }: { params: Promise<{ id: string; releaseId: string }> }
 ) {
   try {
-    const { userId, getToken, orgRole } = await auth();
-    if (!userId) {
-      return NextResponse.json({ success: false, error: 'Unauthorized.' }, { status: 401 });
-    }
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json({ success: false, error: 'Session token expired.' }, { status: 401 });
-    }
-
     const { id, releaseId } = await params;
-    const project = await getProject(token, id);
-    if (!project) {
-      return NextResponse.json({ success: false, error: 'Project not found.' }, { status: 404 });
-    }
+    const { authContext } = await requireProjectPermission(
+      req,
+      id,
+      PERMISSIONS.RELEASE_GATES_APPROVE
+    );
 
-    const body = await req.json();
+    const body = await req.json().catch(() => ({}));
     const { reason = 'Approved release for deployment promotion.', approvalId } = body;
 
-    const supabase = getSupabaseServiceClient();
+    const supabase = getSupabaseUserClient(authContext.clerkToken);
+    if (!supabase) {
+      return NextResponse.json({ success: false, error: 'Database service unavailable.' }, { status: 503 });
+    }
 
     // 1. Fetch latest pending approval for release
     let query = supabase
@@ -55,21 +50,22 @@ export async function POST(
       );
     }
 
-    // 2. Fetch corresponding decision
+    // 2. Fetch corresponding decision scoped strictly to this project & release
     const { data: decisionRow } = await supabase
       .from('release_gate_decisions')
       .select('*')
       .eq('id', approvalRow.decision_id)
-      .single();
+      .eq('project_id', id)
+      .maybeSingle();
 
-    if (!decisionRow) {
+    if (!decisionRow || (decisionRow.release_id && decisionRow.release_id !== releaseId)) {
       return NextResponse.json(
         { success: false, error: 'Corresponding release gate decision record not found.' },
         { status: 404 }
       );
     }
 
-    // 3. Process Approval
+    // 3. Process Approval using DB-verified RBAC role
     const { updatedApproval, updatedDecision } = ReleaseGateApprovalManager.processApproval({
       approval: {
         id: approvalRow.id,
@@ -103,14 +99,14 @@ export async function POST(
         evaluatedBy: decisionRow.evaluated_by,
         source: decisionRow.source,
       },
-      approverId: userId,
-      approverRole: orgRole || 'member',
+      approverId: authContext.userId,
+      approverRole: authContext.role,
       outcome: 'APPROVED',
       reason,
     });
 
-    // 4. Update Database records
-    await supabase
+    // 4. Atomically update PENDING approval record first to prevent concurrent double-approval
+    const { data: updatedApprovalRow, error: approvalUpdateError } = await supabase
       .from('release_gate_approvals')
       .update({
         status: updatedApproval.status,
@@ -118,24 +114,42 @@ export async function POST(
         reason: updatedApproval.reason,
         decided_at: updatedApproval.decidedAt,
       })
-      .eq('id', updatedApproval.id);
+      .eq('id', updatedApproval.id)
+      .eq('project_id', id)
+      .eq('status', 'PENDING')
+      .select('id')
+      .maybeSingle();
 
-    await supabase
+    if (approvalUpdateError) {
+      return NextResponse.json({ success: false, error: approvalUpdateError.message }, { status: 400 });
+    }
+    if (!updatedApprovalRow) {
+      return NextResponse.json(
+        { success: false, error: 'Approval request was already finalized.' },
+        { status: 409 }
+      );
+    }
+
+    const { error: decisionUpdateError } = await supabase
       .from('release_gate_decisions')
       .update({
         decision: updatedDecision.decision,
         evaluated_by: updatedDecision.evaluatedBy,
         evaluated_at: updatedDecision.evaluatedAt,
       })
-      .eq('id', updatedDecision.id);
+      .eq('id', updatedDecision.id)
+      .eq('project_id', id);
+
+    if (decisionUpdateError) {
+      return NextResponse.json({ success: false, error: decisionUpdateError.message }, { status: 400 });
+    }
 
     return NextResponse.json({
       success: true,
       approval: updatedApproval,
       decision: updatedDecision,
     });
-  } catch (err: any) {
-    console.error('[API Release Approve Error]:', err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed approving release gate.', 'API Release Approve Error');
   }
 }

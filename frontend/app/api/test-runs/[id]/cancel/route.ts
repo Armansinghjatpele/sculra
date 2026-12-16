@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
+import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import { getTestRun, cancelTestRun } from '@/services/db';
 
 export async function POST(
@@ -7,21 +8,8 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized user access' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Failed retrieving session token' },
-        { status: 401 }
-      );
-    }
+    const authContext = await getAuthContext(req);
+    requirePermission(authContext, PERMISSIONS.TESTS_CANCEL);
 
     const resolvedParams = await params;
     const testRunId = resolvedParams.id;
@@ -33,14 +21,16 @@ export async function POST(
       );
     }
 
-    // Verify test run exists and user has access
-    const testRun = await getTestRun(token, testRunId);
+    // Verify test run exists and user has project-level cancel permission
+    const testRun = await getTestRun(authContext.clerkToken, testRunId);
     if (!testRun) {
       return NextResponse.json(
         { success: false, error: 'Test run not found or access denied in this workspace scope.' },
         { status: 404 }
       );
     }
+
+    await requireProjectPermission(req, testRun.projectId, PERMISSIONS.TESTS_CANCEL);
 
     if (testRun.status === 'passed' || testRun.status === 'failed' || testRun.status === 'cancelled') {
       return NextResponse.json(
@@ -49,18 +39,14 @@ export async function POST(
       );
     }
 
-    await cancelTestRun(token, testRunId);
+    await cancelTestRun(authContext.clerkToken, testRunId);
 
     return NextResponse.json({
       success: true,
       message: 'Test run cancelled successfully.',
     });
 
-  } catch (err: any) {
-    console.error('[API /api/test-runs/[id]/cancel Exception]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Internal error cancelling test run' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Internal error cancelling test run', 'API /api/test-runs/[id]/cancel Exception');
   }
 }

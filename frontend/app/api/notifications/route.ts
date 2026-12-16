@@ -19,7 +19,14 @@ export async function GET(req: NextRequest) {
     }
 
     const { searchParams } = new URL(req.url);
-    const orgId = searchParams.get('orgId') || authContext.orgId || undefined;
+    const requestedOrgId = searchParams.get('orgId');
+    if (requestedOrgId && requestedOrgId !== authContext.orgId) {
+      return NextResponse.json(
+        { success: false, error: 'Cross-organization query spoofing is forbidden.' },
+        { status: 403 }
+      );
+    }
+    const orgId = authContext.orgId || undefined;
     const projectId = searchParams.get('projectId') || undefined;
     const severity = searchParams.get('severity') || undefined;
     const readParam = searchParams.get('read');

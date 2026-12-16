@@ -1,39 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
+import { getAuthContext, requirePermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import { getProjects, createProject, createProjectSource } from '@/services/db';
-import { validateTestUrl } from '../../../../shared/utils/security';
+import { validateServerUrlWithDns } from '@/lib/security/url-ssrf';
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
-    const { userId, orgId, getToken } = await auth();
-    if (!userId) {
-      return NextResponse.json({ success: false, error: 'Unauthorized user access. Please sign in.' }, { status: 401 });
-    }
+    const authContext = await getAuthContext(req);
+    requirePermission(authContext, PERMISSIONS.PROJECTS_READ);
 
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json({ success: false, error: 'Failed retrieving session token.' }, { status: 401 });
-    }
-
-    const projects = await getProjects(token, orgId);
+    const projects = await getProjects(authContext.clerkToken, authContext.orgId);
     return NextResponse.json({ success: true, projects });
-  } catch (err: any) {
-    console.error('[API Projects GET Error]:', err);
-    return NextResponse.json({ success: false, error: err.message || 'Failed fetching projects.' }, { status: 500 });
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching projects.', 'API Projects GET Error');
   }
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const { userId, orgId, getToken } = await auth();
-    if (!userId) {
-      return NextResponse.json({ success: false, error: 'Unauthorized user access. Please sign in.' }, { status: 401 });
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json({ success: false, error: 'Failed retrieving session token.' }, { status: 401 });
-    }
+    const authContext = await getAuthContext(req);
+    requirePermission(authContext, PERMISSIONS.PROJECTS_CREATE);
 
     const body = await req.json().catch(() => ({}));
     const { name, type, url, repoUrl, environment, branch } = body;
@@ -51,14 +37,14 @@ export async function POST(req: NextRequest) {
       }, { status: 400 });
     }
 
-    // SSRF & URL validation for website / API
+    // SSRF & URL validation for website / API (including DNS rebinding check)
     if (targetType === 'website' || targetType === 'api') {
       const targetUrl = typeof url === 'string' ? url.trim() : '';
       if (!targetUrl) {
         return NextResponse.json({ success: false, error: 'Target URL is required for website/api projects.' }, { status: 400 });
       }
 
-      const urlValidation = validateTestUrl(targetUrl, {
+      const urlValidation = await validateServerUrlWithDns(targetUrl, {
         allowLocalhost: process.env.NODE_ENV === 'development',
       });
 
@@ -89,20 +75,20 @@ export async function POST(req: NextRequest) {
     const targetBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : undefined;
     const targetEnv = typeof environment === 'string' && environment.trim() ? environment.trim() : undefined;
 
-    const project = await createProject(token, {
+    const project = await createProject(authContext.clerkToken, {
       name: name.trim(),
       type: targetType as any,
       url: targetType === 'website' || targetType === 'api' ? url?.trim() : undefined,
       repoUrl: targetType === 'github' ? (repoUrl || url)?.trim() : undefined,
-      clerkOrgId: orgId,
-      clerkUserId: userId,
+      clerkOrgId: authContext.orgId,
+      clerkUserId: authContext.userId,
       environment: targetEnv,
       branch: targetBranch,
     });
 
     // Also register the project source record with honest status
     try {
-      await createProjectSource(token, {
+      await createProjectSource(authContext.clerkToken, {
         projectId: project.id,
         type: targetType.toUpperCase() as any,
         locator: targetType === 'github' ? (repoUrl || url)?.trim() : url?.trim(),
@@ -119,11 +105,7 @@ export async function POST(req: NextRequest) {
       project,
     }, { status: 201 });
 
-  } catch (err: any) {
-    console.error('[API Projects POST Error]:', err);
-    return NextResponse.json({
-      success: false,
-      error: err.message || 'Internal error creating project.',
-    }, { status: 500 });
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Internal error creating project.', 'API Projects POST Error');
   }
 }

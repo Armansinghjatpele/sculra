@@ -4,7 +4,9 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
+import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getSupabaseUserClient } from '@/lib/supabase';
 import { getEntityAutonomousTimeline } from '@/services/db';
 
 export async function GET(
@@ -12,25 +14,28 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized user access. Please sign in.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Failed retrieving session authentication token.' },
-        { status: 401 }
-      );
-    }
+    const authContext = await getAuthContext(req);
+    requirePermission(authContext, PERMISSIONS.ISSUES_READ);
 
     const { id } = await params;
-    const timeline = await getEntityAutonomousTimeline(token, 'issue', id);
+    const supabase = getSupabaseUserClient(authContext.clerkToken);
+    if (supabase) {
+      const { data: issueRow } = await supabase
+        .from('issues')
+        .select('id, project_id')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (!issueRow?.project_id) {
+        return NextResponse.json(
+          { success: false, error: 'Issue not found or access denied.' },
+          { status: 404 }
+        );
+      }
+      await requireProjectPermission(req, issueRow.project_id, PERMISSIONS.ISSUES_READ);
+    }
+
+    const timeline = await getEntityAutonomousTimeline(authContext.clerkToken, 'issue', id);
 
     return NextResponse.json({
       success: true,
@@ -38,11 +43,7 @@ export async function GET(
       count: timeline.length,
       timeline,
     });
-  } catch (err: any) {
-    console.error('[API Issues/[id]/timeline GET Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching issue timeline.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching issue timeline.', 'API Issues/[id]/timeline GET Error');
   }
 }

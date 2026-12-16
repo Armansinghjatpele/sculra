@@ -4,33 +4,30 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import { cancelFixRemediation } from '@/services/db';
+import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { cancelFixRemediation, getFixRemediation } from '@/services/db';
 
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized access. Sign in required.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Session token expired or missing.' },
-        { status: 401 }
-      );
-    }
+    const authContext = await getAuthContext(req);
+    requirePermission(authContext, PERMISSIONS.FIX_AGENT_APPLY);
 
     const { id } = await params;
-    const cancelled = await cancelFixRemediation(token, id);
+    const existing = await getFixRemediation(authContext.clerkToken, id);
+    if (!existing) {
+      return NextResponse.json(
+        { success: false, error: 'Failed to cancel remediation or record not found.' },
+        { status: 404 }
+      );
+    }
+
+    await requireProjectPermission(req, existing.remediation.projectId, PERMISSIONS.FIX_AGENT_APPLY);
+
+    const cancelled = await cancelFixRemediation(authContext.clerkToken, id);
 
     if (!cancelled) {
       return NextResponse.json(
@@ -44,11 +41,7 @@ export async function POST(
       remediation: cancelled,
       message: 'Fix remediation cancelled successfully.',
     });
-  } catch (err: any) {
-    console.error('[API Fix Cancel Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed cancelling remediation.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed cancelling remediation.', 'API Fix Cancel Error');
   }
 }

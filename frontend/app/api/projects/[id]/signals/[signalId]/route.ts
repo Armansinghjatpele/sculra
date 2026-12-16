@@ -5,7 +5,8 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
-import { getSupabaseServiceClient } from '@/lib/supabase';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getSupabaseUserClient } from '@/lib/supabase';
 
 export async function GET(
   req: NextRequest,
@@ -13,9 +14,9 @@ export async function GET(
 ) {
   try {
     const { id, signalId } = await params;
-    await requireProjectPermission(req, id, PERMISSIONS.SIGNALS_READ);
+    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.SIGNALS_READ);
 
-    const supabase = getSupabaseServiceClient();
+    const supabase = getSupabaseUserClient(authContext.clerkToken);
     if (!supabase) {
       return NextResponse.json(
         { success: false, error: 'Database service unavailable.' },
@@ -37,17 +38,19 @@ export async function GET(
       );
     }
 
-    // Get correlations
+    // Get correlations (strictly project-scoped)
     const { data: correlations } = await supabase
       .from('signal_correlations')
       .select('*')
+      .eq('project_id', id)
       .eq('signal_id', signalId)
       .order('evaluated_at', { ascending: false });
 
-    // Get QA memory records
+    // Get QA memory records (strictly project-scoped)
     const { data: memoryRecords } = await supabase
       .from('qa_feedback_memory')
       .select('*')
+      .eq('project_id', id)
       .eq('signal_id', signalId)
       .order('created_at', { ascending: false });
 
@@ -57,11 +60,7 @@ export async function GET(
       correlations: correlations || [],
       memoryRecords: memoryRecords || [],
     });
-  } catch (err: any) {
-    const status = err.statusCode || 500;
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching signal details.', code: err.code },
-      { status }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching signal details.', 'API Signal Detail GET Error');
   }
 }

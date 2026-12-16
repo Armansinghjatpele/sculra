@@ -36,7 +36,8 @@ export async function POST(
     }
 
     // Check status
-    if (approval.status !== 'PENDING') {
+    const currentStatus = approval.status as string;
+    if (currentStatus !== 'PENDING' && currentStatus !== 'APPROVAL_REQUIRED') {
       return NextResponse.json(
         {
           success: false,

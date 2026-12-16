@@ -4,7 +4,8 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
+import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import { getFixRemediation } from '@/services/db';
 
 export async function GET(
@@ -12,25 +13,11 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized access. Sign in required.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Session token expired or missing.' },
-        { status: 401 }
-      );
-    }
+    const authContext = await getAuthContext(req);
+    requirePermission(authContext, PERMISSIONS.FIX_AGENT_READ);
 
     const { id } = await params;
-    const result = await getFixRemediation(token, id);
+    const result = await getFixRemediation(authContext.clerkToken, id);
 
     if (!result) {
       return NextResponse.json(
@@ -39,16 +26,14 @@ export async function GET(
       );
     }
 
+    await requireProjectPermission(req, result.remediation.projectId, PERMISSIONS.FIX_AGENT_READ);
+
     return NextResponse.json({
       success: true,
       remediation: result.remediation,
       evidence: result.evidence,
     });
-  } catch (err: any) {
-    console.error('[API Fix Detail GET Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching fix remediation.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching fix remediation.', 'API Fix Detail GET Error');
   }
 }

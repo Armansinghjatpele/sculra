@@ -4,39 +4,17 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import { getProject, getProjectAutonomousDecisions } from '@/services/db';
+import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getProjectAutonomousDecisions } from '@/services/db';
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized. Sign in required.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Session token expired or missing.' },
-        { status: 401 }
-      );
-    }
-
     const { id } = await params;
-    const project = await getProject(token, id);
-    if (!project) {
-      return NextResponse.json(
-        { success: false, error: 'Project not found or access denied.' },
-        { status: 404 }
-      );
-    }
+    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.OBSERVABILITY_READ);
 
     const { searchParams } = new URL(req.url);
     const limit = Math.min(
@@ -44,7 +22,7 @@ export async function GET(
       200
     );
 
-    const decisions = await getProjectAutonomousDecisions(token, id, limit);
+    const decisions = await getProjectAutonomousDecisions(authContext.clerkToken, id, limit);
 
     return NextResponse.json({
       success: true,
@@ -52,11 +30,7 @@ export async function GET(
       count: decisions.length,
       decisions,
     });
-  } catch (err: any) {
-    console.error('[API Project Autonomous Decisions GET Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching autonomous decisions.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching autonomous decisions.', 'API Project Autonomous Decisions GET Error');
   }
 }

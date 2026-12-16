@@ -10,6 +10,37 @@ vi.mock('@clerk/nextjs/server', () => ({
   currentUser: vi.fn(),
 }));
 
+let mockOrgMembershipRole = 'qa_lead';
+vi.mock('@/lib/supabase', () => ({
+  getSupabaseUserClient: () => ({
+    from: vi.fn((table: string) => {
+      const builder: any = {
+        select: vi.fn().mockImplementation(() => builder),
+        eq: vi.fn().mockImplementation(() => builder),
+        maybeSingle: vi.fn().mockImplementation(async () => {
+          if (table === 'organizations') {
+            return { data: { id: 'org-uuid-1', clerk_organization_id: 'org_1' }, error: null };
+          }
+          if (table === 'organization_memberships') {
+            return {
+              data: {
+                id: 'mem-1',
+                organization_id: 'org-uuid-1',
+                clerk_user_id: 'user_1',
+                role: mockOrgMembershipRole,
+                status: 'active',
+              },
+              error: null,
+            };
+          }
+          return { data: null, error: null };
+        }),
+      };
+      return builder;
+    }),
+  }),
+}));
+
 // Mock Database Service
 vi.mock('@/services/db', () => ({
   getProject: vi.fn(),
@@ -25,6 +56,7 @@ vi.mock('@/services/db', () => ({
 describe('Sculra Test Runs API Suite', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockOrgMembershipRole = 'qa_lead';
   });
 
   describe('POST /api/test-runs (Create & Queue Test Run)', () => {
@@ -40,7 +72,7 @@ describe('Sculra Test Runs API Suite', () => {
       const res = await createRunHandler(req);
       expect(res.status).toBe(401);
       const json = await res.json();
-      expect(json.error).toContain('Unauthorized');
+      expect(json.error).toMatch(/Unauthorized|Authentication required/i);
     });
 
     it('should return 404 when project does not exist or access is denied', async () => {
@@ -81,6 +113,8 @@ describe('Sculra Test Runs API Suite', () => {
         status: 'passed',
         openIssuesCount: 0,
         releaseScore: 90,
+        createdBy: 'user_1',
+        organizationId: null,
       });
 
       const req = new NextRequest('http://localhost:3000/api/test-runs', {
@@ -111,6 +145,8 @@ describe('Sculra Test Runs API Suite', () => {
         status: 'passed',
         openIssuesCount: 0,
         releaseScore: 90,
+        createdBy: 'user_1',
+        organizationId: null,
       });
 
       const req = new NextRequest('http://localhost:3000/api/test-runs', {
@@ -141,6 +177,8 @@ describe('Sculra Test Runs API Suite', () => {
         status: 'passed',
         openIssuesCount: 0,
         releaseScore: 95,
+        createdBy: 'user_1',
+        organizationId: null,
       });
       vi.mocked(getTestRuns).mockResolvedValue([
         {
@@ -184,6 +222,8 @@ describe('Sculra Test Runs API Suite', () => {
         status: 'passed',
         openIssuesCount: 0,
         releaseScore: 95,
+        organization_id: 'org-uuid-1',
+        clerk_organization_id: 'org_1',
       });
       vi.mocked(getTestRuns).mockResolvedValue([]);
       vi.mocked(createTestRun).mockResolvedValue({
@@ -209,17 +249,60 @@ describe('Sculra Test Runs API Suite', () => {
         triggerType: 'manual',
       });
     });
+
+    it('should return 403 when organization VIEWER attempts to start a test run', async () => {
+      const { auth } = await import('@clerk/nextjs/server');
+      const { getProject, createTestRun } = await import('@/services/db');
+
+      mockOrgMembershipRole = 'viewer';
+      vi.mocked(auth).mockResolvedValue({
+        userId: 'user_1',
+        orgId: 'org_1',
+        getToken: vi.fn().mockResolvedValue('token_1'),
+      } as any);
+      vi.mocked(getProject).mockResolvedValue({
+        id: 'proj-valid',
+        name: 'Sculra App',
+        type: 'website',
+        url: 'https://sculra.com',
+        status: 'passed',
+        openIssuesCount: 0,
+        releaseScore: 95,
+        organization_id: 'org-uuid-1',
+        clerk_organization_id: 'org_1',
+      });
+
+      const req = new NextRequest('http://localhost:3000/api/test-runs', {
+        method: 'POST',
+        body: JSON.stringify({ projectId: 'proj-valid' }),
+      });
+
+      const res = await createRunHandler(req);
+      expect(res.status).toBe(403);
+      expect(createTestRun).not.toHaveBeenCalled();
+    });
   });
 
   describe('GET /api/test-runs/[id] (Retrieve Test Run & Evidence)', () => {
     it('should return test run details and evidence collection', async () => {
       const { auth } = await import('@clerk/nextjs/server');
-      const { getTestRun, getTestEvidence } = await import('@/services/db');
+      const { getProject, getTestRun, getTestEvidence } = await import('@/services/db');
 
       vi.mocked(auth).mockResolvedValue({
         userId: 'user_1',
         getToken: vi.fn().mockResolvedValue('token_1'),
       } as any);
+      vi.mocked(getProject).mockResolvedValue({
+        id: 'proj-1',
+        name: 'Sculra App',
+        type: 'website',
+        url: 'https://sculra.com',
+        status: 'passed',
+        openIssuesCount: 0,
+        releaseScore: 95,
+        createdBy: 'user_1',
+        organizationId: null,
+      });
       vi.mocked(getTestRun).mockResolvedValue({
         id: 'run-123',
         projectId: 'proj-1',
@@ -258,12 +341,23 @@ describe('Sculra Test Runs API Suite', () => {
   describe('POST /api/test-runs/[id]/cancel (Cancel Active Run)', () => {
     it('should cancel queued or running test runs', async () => {
       const { auth } = await import('@clerk/nextjs/server');
-      const { getTestRun, cancelTestRun } = await import('@/services/db');
+      const { getProject, getTestRun, cancelTestRun } = await import('@/services/db');
 
       vi.mocked(auth).mockResolvedValue({
         userId: 'user_1',
         getToken: vi.fn().mockResolvedValue('token_1'),
       } as any);
+      vi.mocked(getProject).mockResolvedValue({
+        id: 'proj-1',
+        name: 'Sculra App',
+        type: 'website',
+        url: 'https://sculra.com',
+        status: 'passed',
+        openIssuesCount: 0,
+        releaseScore: 95,
+        createdBy: 'user_1',
+        organizationId: null,
+      });
       vi.mocked(getTestRun).mockResolvedValue({
         id: 'run-running',
         projectId: 'proj-1',
@@ -291,12 +385,23 @@ describe('Sculra Test Runs API Suite', () => {
 
     it('should reject cancelling already completed runs', async () => {
       const { auth } = await import('@clerk/nextjs/server');
-      const { getTestRun } = await import('@/services/db');
+      const { getProject, getTestRun } = await import('@/services/db');
 
       vi.mocked(auth).mockResolvedValue({
         userId: 'user_1',
         getToken: vi.fn().mockResolvedValue('token_1'),
       } as any);
+      vi.mocked(getProject).mockResolvedValue({
+        id: 'proj-1',
+        name: 'Sculra App',
+        type: 'website',
+        url: 'https://sculra.com',
+        status: 'passed',
+        openIssuesCount: 0,
+        releaseScore: 95,
+        createdBy: 'user_1',
+        organizationId: null,
+      });
       vi.mocked(getTestRun).mockResolvedValue({
         id: 'run-passed',
         projectId: 'proj-1',

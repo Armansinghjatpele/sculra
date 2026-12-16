@@ -1,15 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import { getProject } from '@/services/db';
-import { validateTestUrl } from '../../../../../shared/utils/security';
+import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { validateServerUrlWithDns } from '@/lib/security/url-ssrf';
 
 export async function POST(req: NextRequest) {
   try {
-    const { userId, getToken } = await auth();
-    if (!userId) {
-      return NextResponse.json({ error: 'Unauthorized user access' }, { status: 401 });
-    }
-
     const body = await req.json().catch(() => ({}));
     const { projectId, url, type, branch } = body;
 
@@ -17,21 +12,16 @@ export async function POST(req: NextRequest) {
     let targetType = (type || 'website').toLowerCase();
     let targetBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : undefined;
 
-    // If projectId is provided, load the project details from Supabase to verify ownership & access
     if (projectId) {
-      const token = await getToken();
-      if (!token) {
-        return NextResponse.json({ error: 'Failed retrieving session token' }, { status: 401 });
-      }
-      const project = await getProject(token, projectId);
-      if (!project) {
-        return NextResponse.json({ error: 'Project target not found or access denied in this workspace' }, { status: 404 });
-      }
+      const { project } = await requireProjectPermission(req, projectId, PERMISSIONS.SOURCES_VALIDATE);
       targetUrl = project.url || project.repoUrl || '';
       targetType = (project.type || 'website').toLowerCase();
       if (project.branch) {
         targetBranch = targetBranch || project.branch;
       }
+    } else {
+      const authContext = await getAuthContext(req);
+      requirePermission(authContext, PERMISSIONS.SOURCES_VALIDATE);
     }
 
     // 1. Unsupported source types (zip, desktop)
@@ -203,8 +193,8 @@ export async function POST(req: NextRequest) {
       }, { status: 400 });
     }
 
-    // Server-side URL & SSRF validation
-    const urlValidation = validateTestUrl(targetUrl, {
+    // Server-side URL, DNS rebinding & SSRF validation
+    const urlValidation = await validateServerUrlWithDns(targetUrl, {
       allowLocalhost: process.env.NODE_ENV === 'development',
     });
 
@@ -263,8 +253,8 @@ export async function POST(req: NextRequest) {
             }, { status: 400 });
           }
 
-          // Enforce SSRF validation on the redirect target
-          const redirectValidation = validateTestUrl(resolvedRedirect.toString(), {
+          // Enforce SSRF + DNS rebinding validation on the redirect target
+          const redirectValidation = await validateServerUrlWithDns(resolvedRedirect.toString(), {
             allowLocalhost: process.env.NODE_ENV === 'development',
           });
 
@@ -321,8 +311,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-  } catch (err: any) {
-    console.error('[Connection Check Exception]:', err);
-    return NextResponse.json({ error: 'Internal connection validator error' }, { status: 500 });
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Internal connection validator error', 'Connection Check Exception');
   }
 }

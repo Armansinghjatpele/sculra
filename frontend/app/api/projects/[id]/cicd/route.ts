@@ -4,67 +4,57 @@
 // ==============================================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
+import { randomBytes } from 'crypto';
+import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import {
   getProjectCIConfig,
   updateProjectCIConfig,
   getCICDWebhookEvents,
   getCICDGateResults,
   getProjectChangeAnalyses,
-  getProject,
 } from '@/services/db';
+
+function maskWebhookSecret(secret?: string | null): { masked: string; hasSecret: boolean } {
+  const raw = typeof secret === 'string' ? secret.trim() : '';
+  if (!raw) {
+    return { masked: '', hasSecret: false };
+  }
+  const suffix = raw.length > 4 ? raw.slice(-4) : '••••';
+  return { masked: `whsec_••••••••${suffix}`, hasSecret: true };
+}
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized access. Sign in required.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Session token expired or missing.' },
-        { status: 401 }
-      );
-    }
-
     const { id } = await params;
-    const project = await getProject(token, id);
-    if (!project) {
-      return NextResponse.json(
-        { success: false, error: 'Project not found or access denied.' },
-        { status: 404 }
-      );
-    }
+    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.CICD_READ);
 
     const [config, events, gateResults, changeAnalyses] = await Promise.all([
-      getProjectCIConfig(token, id),
-      getCICDWebhookEvents(token, id, 30),
-      getCICDGateResults(token, id, 30),
-      getProjectChangeAnalyses(token, id, 10),
+      getProjectCIConfig(authContext.clerkToken, id),
+      getCICDWebhookEvents(authContext.clerkToken, id, 30),
+      getCICDGateResults(authContext.clerkToken, id, 30),
+      getProjectChangeAnalyses(authContext.clerkToken, id, 10),
     ]);
+
+    const { masked, hasSecret } = maskWebhookSecret(config?.ciWebhookSecret);
+    const sanitizedConfig = {
+      ...config,
+      ciWebhookSecret: masked,
+      hasWebhookSecret: hasSecret,
+    };
 
     return NextResponse.json({
       success: true,
-      config,
+      config: sanitizedConfig,
       events,
       gateResults,
       changeAnalyses,
     });
-  } catch (err: any) {
-    console.error('[API Project CI/CD GET Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed fetching CI/CD settings.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed fetching CI/CD settings.', 'API Project CI/CD GET Error');
   }
 }
 
@@ -73,52 +63,52 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized access. Sign in required.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Session token expired or missing.' },
-        { status: 401 }
-      );
-    }
-
     const { id } = await params;
-    const project = await getProject(token, id);
-    if (!project) {
-      return NextResponse.json(
-        { success: false, error: 'Project not found or access denied.' },
-        { status: 404 }
-      );
-    }
+    const { authContext } = await requireProjectPermission(req, id, PERMISSIONS.CICD_CONFIGURE);
 
     const body = await req.json().catch(() => ({}));
+    const updates: Parameters<typeof updateProjectCIConfig>[2] = {};
 
-    // If request asks to regenerate webhook secret
-    if (body.regenerateSecret) {
-      body.ciWebhookSecret = `sec_${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`;
-      delete body.regenerateSecret;
+    if (typeof body.ciEnabled === 'boolean') updates.ciEnabled = body.ciEnabled;
+    if (typeof body.githubRepoOwner === 'string') updates.githubRepoOwner = body.githubRepoOwner;
+    if (typeof body.githubRepoName === 'string') updates.githubRepoName = body.githubRepoName;
+    if (typeof body.ciDefaultBranch === 'string') updates.ciDefaultBranch = body.ciDefaultBranch;
+    if (typeof body.ciTriggerOnPush === 'boolean') updates.ciTriggerOnPush = body.ciTriggerOnPush;
+    if (typeof body.ciTriggerOnPr === 'boolean') updates.ciTriggerOnPr = body.ciTriggerOnPr;
+    if (
+      typeof body.ciGatePolicy === 'string' &&
+      ['BLOCK_ON_CRITICAL_ISSUE', 'STRICT', 'PERMISSIVE', 'BLOCK_ON_REGRESSION'].includes(body.ciGatePolicy)
+    ) {
+      updates.ciGatePolicy = body.ciGatePolicy;
     }
 
-    const updated = await updateProjectCIConfig(token, id, body);
+    let regeneratedSecret: string | null = null;
+    if (body.regenerateSecret === true) {
+      regeneratedSecret = `whsec_${randomBytes(24).toString('hex')}`;
+      updates.ciWebhookSecret = regeneratedSecret;
+    } else if (
+      typeof body.ciWebhookSecret === 'string' &&
+      body.ciWebhookSecret.trim().length > 0 &&
+      !body.ciWebhookSecret.includes('••••')
+    ) {
+      updates.ciWebhookSecret = body.ciWebhookSecret.trim();
+    }
+
+    const updated = await updateProjectCIConfig(authContext.clerkToken, id, updates);
+    const { ci_webhook_secret, ...restUpdated } = (updated || {}) as Record<string, any>;
+    const { masked, hasSecret } = maskWebhookSecret(ci_webhook_secret);
 
     return NextResponse.json({
       success: true,
-      config: updated,
+      config: {
+        ...restUpdated,
+        ciWebhookSecret: regeneratedSecret || masked,
+        hasWebhookSecret: regeneratedSecret ? true : hasSecret,
+        ...(regeneratedSecret ? { generatedWebhookSecret: regeneratedSecret } : {}),
+      },
       message: 'Project CI/CD settings updated successfully.',
     });
-  } catch (err: any) {
-    console.error('[API Project CI/CD PATCH Error]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed updating CI/CD settings.' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Failed updating CI/CD settings.', 'API Project CI/CD PATCH Error');
   }
 }

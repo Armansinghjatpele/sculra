@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
+import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import { getTestRun, getTestEvidence, getTestRunIssues, getTestRunHistorySignals } from '@/services/db';
 
 export async function GET(
@@ -7,21 +8,8 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { userId, getToken } = await auth();
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized user access' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Failed retrieving session token' },
-        { status: 401 }
-      );
-    }
+    const authContext = await getAuthContext(req);
+    requirePermission(authContext, PERMISSIONS.TESTS_READ);
 
     const resolvedParams = await params;
     const testRunId = resolvedParams.id;
@@ -33,19 +21,21 @@ export async function GET(
       );
     }
 
-    const [testRun, evidence, issues, signals] = await Promise.all([
-      getTestRun(token, testRunId),
-      getTestEvidence(token, testRunId),
-      getTestRunIssues(token, testRunId),
-      getTestRunHistorySignals(token, testRunId),
-    ]);
-
+    const testRun = await getTestRun(authContext.clerkToken, testRunId);
     if (!testRun) {
       return NextResponse.json(
         { success: false, error: 'Test run not found or access denied in this workspace scope.' },
         { status: 404 }
       );
     }
+
+    await requireProjectPermission(req, testRun.projectId, PERMISSIONS.TESTS_READ);
+
+    const [evidence, issues, signals] = await Promise.all([
+      getTestEvidence(authContext.clerkToken, testRunId),
+      getTestRunIssues(authContext.clerkToken, testRunId),
+      getTestRunHistorySignals(authContext.clerkToken, testRunId),
+    ]);
 
     return NextResponse.json({
       success: true,
@@ -55,11 +45,7 @@ export async function GET(
       signals: signals || [],
     });
 
-  } catch (err: any) {
-    console.error('[API /api/test-runs/[id] Exception]:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Internal error retrieving test run' },
-      { status: 500 }
-    );
+  } catch (err) {
+    return toAuthErrorResponse(err, 'Internal error retrieving test run', 'API /api/test-runs/[id] Exception');
   }
 }

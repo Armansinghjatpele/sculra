@@ -22,7 +22,14 @@ export async function GET(req: NextRequest) {
     }
 
     const { searchParams } = new URL(req.url);
-    const orgId = searchParams.get('orgId') || authContext.orgId || undefined;
+    const requestedOrgId = searchParams.get('orgId');
+    if (requestedOrgId && requestedOrgId !== authContext.orgId) {
+      return NextResponse.json(
+        { success: false, error: 'Cross-organization query spoofing is forbidden.' },
+        { status: 403 }
+      );
+    }
+    const orgId = authContext.orgId || undefined;
     const projectId = searchParams.get('projectId') || undefined;
 
     const preferences = await getNotificationPreferences(
@@ -56,10 +63,17 @@ export async function PATCH(req: NextRequest) {
     }
 
     const body = await req.json();
+    const bodyOrg = body?.organization_id ?? body?.organizationId;
+    if (bodyOrg && bodyOrg !== authContext.orgId && bodyOrg !== authContext.internalOrgId) {
+      return NextResponse.json(
+        { success: false, error: 'Cross-organization update spoofing is forbidden.' },
+        { status: 403 }
+      );
+    }
     const updated = await updateNotificationPreference(authContext.clerkToken, {
       ...body,
       clerk_user_id: authContext.userId,
-      organization_id: body.organization_id || authContext.orgId,
+      organization_id: authContext.orgId ?? null,
     });
 
     return NextResponse.json({
