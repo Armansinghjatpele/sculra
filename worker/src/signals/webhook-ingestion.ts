@@ -185,18 +185,20 @@ export class ProductionSignalWebhookIngestionService {
     }
 
     for (const signal of normalizedSignals) {
-      // Check deduplication
+      // Check project-scoped deduplication so different projects/tenants never collide on provider_signal_id
       if (supabase && signal.providerSignalId) {
-        const { data: existing } = await supabase
+        let dedupQuery: any = supabase
           .from('production_signals')
           .select('id, occurrence_count')
+          .eq('project_id', targetProjectId)
           .eq('provider', signal.provider)
-          .eq('provider_signal_id', signal.providerSignalId)
-          .maybeSingle();
+          .eq('provider_signal_id', signal.providerSignalId);
+
+        const { data: existing } = await dedupQuery.maybeSingle();
 
         if (existing) {
-          // Increment occurrence count idempotently
-          await supabase
+          // Increment occurrence count idempotently scoped to project
+          let upQuery: any = supabase
             .from('production_signals')
             .update({
               occurrence_count: (existing.occurrence_count || 1) + 1,
@@ -204,6 +206,10 @@ export class ProductionSignalWebhookIngestionService {
               updated_at: new Date().toISOString(),
             })
             .eq('id', existing.id);
+          if (upQuery && typeof upQuery.eq === 'function') {
+            upQuery = upQuery.eq('project_id', targetProjectId);
+          }
+          await upQuery;
 
           return {
             accepted: true,
@@ -217,7 +223,7 @@ export class ProductionSignalWebhookIngestionService {
 
       // Persist signal
       if (supabase) {
-        await supabase.from('production_signals').insert({
+        const insertRes: any = await supabase.from('production_signals').insert({
           id: signal.id,
           organization_id: signal.organizationId,
           project_id: signal.projectId,
@@ -246,6 +252,37 @@ export class ProductionSignalWebhookIngestionService {
           created_at: signal.createdAt,
           updated_at: signal.updatedAt,
         });
+
+        const insertSignalErr = insertRes?.error;
+        if (insertSignalErr && insertSignalErr.code === '23505' && signal.providerSignalId) {
+          const { data: raceRow } = await supabase
+            .from('production_signals')
+            .select('id, occurrence_count')
+            .eq('project_id', targetProjectId)
+            .eq('provider', signal.provider)
+            .eq('provider_signal_id', signal.providerSignalId)
+            .maybeSingle();
+
+          if (raceRow) {
+            await supabase
+              .from('production_signals')
+              .update({
+                occurrence_count: (raceRow.occurrence_count || 1) + 1,
+                last_observed_at: signal.lastObservedAt,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', raceRow.id)
+              .eq('project_id', targetProjectId);
+          }
+
+          return {
+            accepted: true,
+            statusCode: 200,
+            isDuplicate: true,
+            status: 'DUPLICATE_UPDATED',
+            signalsCount: 1,
+          };
+        }
       }
 
       insertedSignals.push(signal);

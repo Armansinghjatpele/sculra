@@ -56,16 +56,20 @@ export async function POST(
       process.env[`${provider.toUpperCase()}_WEBHOOK_SECRET`] ||
       process.env.DEPLOYMENT_WEBHOOK_SECRET;
 
-    if (supabase && candidateProjectId && !webhookSecret) {
+    let projectOrgId: string | undefined;
+    if (supabase && candidateProjectId) {
       try {
         const { data: proj } = await supabase
           .from('projects')
-          .select('webhook_secret')
+          .select('id, organization_id, ci_webhook_secret')
           .eq('id', candidateProjectId)
           .maybeSingle();
 
-        if (proj?.webhook_secret) {
-          webhookSecret = proj.webhook_secret;
+        if (proj) {
+          projectOrgId = proj.organization_id || undefined;
+          if (!webhookSecret && proj.ci_webhook_secret) {
+            webhookSecret = proj.ci_webhook_secret;
+          }
         }
       } catch {
         // Fallback below
@@ -81,7 +85,7 @@ export async function POST(
         headers,
         webhookSecret,
         projectId: candidateProjectId,
-        organizationId: headers['x-sculra-org-id'] || payload.organizationId || payload.orgId,
+        organizationId: projectOrgId ?? (headers['x-sculra-org-id'] || payload.organizationId || payload.orgId),
       },
       supabase
     );

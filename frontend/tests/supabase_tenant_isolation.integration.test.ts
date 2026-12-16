@@ -5583,8 +5583,8 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
 
         const catalogAudit = queryLocalSecurityCatalogAudit();
         expect(catalogAudit).not.toBeNull();
-        expect(catalogAudit?.publicTablesCount).toBe(55);
-        expect(catalogAudit?.publicPoliciesCount).toBe(141);
+        expect(catalogAudit?.publicTablesCount).toBe(56);
+        expect(catalogAudit?.publicPoliciesCount).toBe(142);
         expect(catalogAudit?.publicServiceRolePoliciesCount).toBe(0);
         expect(catalogAudit?.duplicatePoliciesCount).toBe(0);
         expect(catalogAudit?.clientDdlGrantsRemaining).toBe(0);
@@ -5594,6 +5594,358 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
           { name: 'fail_exhausted_stale_jobs', anonExec: false, authExec: false, srvExec: true },
           { name: 'heartbeat_execution_job', anonExec: false, authExec: false, srvExec: true },
         ]);
+      }
+    });
+
+    it('Scenario 46 (Prompt 90 Phase 1): resolveAuthContext & requireProjectAccess enforce active DB membership, suspended/removed blocks, and multi-org active session scoping against real PostgreSQL', async () => {
+      if (!preflight.config?.isLocal) {
+        return;
+      }
+
+      const prevSupaUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+      const prevSupaAnon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      process.env.NEXT_PUBLIC_SUPABASE_URL = preflight.config.url;
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = preflight.config.anonKey;
+
+      try {
+        const { resolveAuthContext } = await import('../lib/authz/organization-access');
+        const { requireProjectAccess } = await import('../lib/authz/project-access');
+        const { OrgAccessDeniedError, ResourceAccessDeniedError } = await import(
+          '../lib/authz/authorization-errors'
+        );
+
+        const localSecret =
+          process.env.LOCAL_SUPABASE_JWT_SECRET?.trim() ||
+          process.env.SUPABASE_JWT_SECRET?.trim() ||
+          DEFAULT_LOCAL_JWT_SECRET;
+        const now = Math.floor(Date.now() / 1000);
+
+        // 1. Active Tenant A Admin can resolve context & access Org A project
+        const ctxA = await resolveAuthContext({
+          userId: userAId,
+          orgId: preflight.config.tenantA.orgId,
+          orgRole: 'org:admin',
+          clerkToken: preflight.config.tenantA.jwt,
+        });
+        expect(ctxA.membershipStatus).toBe('ACTIVE');
+        expect(ctxA.internalOrgId).toBe(testOrgAId);
+        expect(ctxA.role).toBe('ADMIN');
+
+        const verifiedA = await requireProjectAccess(ctxA, testProjectAId);
+        expect(verifiedA.project.organization_id).toBe(testOrgAId);
+        expect(verifiedA.project.clerk_organization_id).toBe(preflight.config.tenantA.orgId);
+
+        // Cross-org access from Org A fails closed
+        await expect(requireProjectAccess(ctxA, testProjectBId)).rejects.toBeInstanceOf(
+          ResourceAccessDeniedError
+        );
+
+        // 2. Suspended and removed memberships fail closed in resolveAuthContext
+        const removedUserId = `user_p90_removed_${crypto.randomUUID().slice(0, 8)}`;
+        const suspendedUserId = `user_p90_suspended_${crypto.randomUUID().slice(0, 8)}`;
+        fixtureRegistry.recordMembership(testOrgAId, removedUserId);
+        fixtureRegistry.recordMembership(testOrgAId, suspendedUserId);
+
+        const { error: badMemErr } = await adminClient.from('organization_memberships').insert([
+          { organization_id: testOrgAId, clerk_user_id: removedUserId, role: 'admin', status: 'removed' },
+          { organization_id: testOrgAId, clerk_user_id: suspendedUserId, role: 'admin', status: 'suspended' },
+        ]);
+        expect(badMemErr).toBeNull();
+
+        const signFor = (sub: string, orgId?: string | null) =>
+          signHs256Jwt(
+            {
+              sub,
+              ...(orgId ? { org_id: orgId } : {}),
+              role: 'authenticated',
+              aud: 'authenticated',
+              app_metadata: { provider: 'clerk' },
+              exp: now + 3600,
+              iat: now,
+            },
+            localSecret
+          );
+
+        await expect(
+          resolveAuthContext({
+            userId: removedUserId,
+            orgId: preflight.config.tenantA.orgId,
+            orgRole: 'org:admin',
+            clerkToken: signFor(removedUserId, preflight.config.tenantA.orgId),
+          })
+        ).rejects.toBeInstanceOf(OrgAccessDeniedError);
+
+        await expect(
+          resolveAuthContext({
+            userId: suspendedUserId,
+            orgId: preflight.config.tenantA.orgId,
+            orgRole: 'org:admin',
+            clerkToken: signFor(suspendedUserId, preflight.config.tenantA.orgId),
+          })
+        ).rejects.toBeInstanceOf(OrgAccessDeniedError);
+
+        // 3. Multi-org user active in Org A is isolated from Org B projects at app authorization layer
+        const multiOrgUserId = `user_p90_multi_${crypto.randomUUID().slice(0, 8)}`;
+        fixtureRegistry.recordMembership(testOrgAId, multiOrgUserId);
+        fixtureRegistry.recordMembership(testOrgBId, multiOrgUserId);
+        const { error: multiMemErr } = await adminClient.from('organization_memberships').insert([
+          { organization_id: testOrgAId, clerk_user_id: multiOrgUserId, role: 'owner', status: 'active' },
+          { organization_id: testOrgBId, clerk_user_id: multiOrgUserId, role: 'owner', status: 'active' },
+        ]);
+        expect(multiMemErr).toBeNull();
+
+        const ctxMultiOrgA = await resolveAuthContext({
+          userId: multiOrgUserId,
+          orgId: preflight.config.tenantA.orgId,
+          orgRole: 'org:owner',
+          clerkToken: signFor(multiOrgUserId, preflight.config.tenantA.orgId),
+        });
+        expect(ctxMultiOrgA.internalOrgId).toBe(testOrgAId);
+        expect((await requireProjectAccess(ctxMultiOrgA, testProjectAId)).project.id).toBe(testProjectAId);
+        await expect(requireProjectAccess(ctxMultiOrgA, testProjectBId)).rejects.toBeInstanceOf(
+          ResourceAccessDeniedError
+        );
+
+        // 4. Personal workspace isolation against real PostgreSQL
+        const ctxPersonalC = await resolveAuthContext({
+          userId: userCId,
+          orgId: null,
+          orgRole: null,
+          clerkToken: preflight.config.userC.jwt,
+        });
+        expect((await requireProjectAccess(ctxPersonalC, testPersonalProjectCId)).project.id).toBe(
+          testPersonalProjectCId
+        );
+        await expect(requireProjectAccess(ctxPersonalC, testPersonalProjectDId)).rejects.toBeInstanceOf(
+          ResourceAccessDeniedError
+        );
+        await expect(requireProjectAccess(ctxPersonalC, testProjectAId)).rejects.toBeInstanceOf(
+          ResourceAccessDeniedError
+        );
+      } finally {
+        if (prevSupaUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+        else process.env.NEXT_PUBLIC_SUPABASE_URL = prevSupaUrl;
+        if (prevSupaAnon === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+        else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = prevSupaAnon;
+      }
+    });
+
+    it('Scenario 47 (Prompt 90 Phase 2): credential lifecycle persists AES-256-GCM encrypted secrets to PostgreSQL, rotates keys, enforces RLS, and cascades deletion', async () => {
+      if (!preflight.config?.isLocal) {
+        return;
+      }
+
+      const prevSupaUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+      const prevSupaAnon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      const prevSvcKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+      const prevKeyV1 = process.env.SCULRA_VAULT_KEY_V1;
+      const prevKeyV2 = process.env.SCULRA_VAULT_KEY_V2;
+      const prevReq = process.env.SCULRA_REQUIRE_VAULT_KEY;
+
+      process.env.NEXT_PUBLIC_SUPABASE_URL = preflight.config.url;
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = preflight.config.anonKey;
+      process.env.SUPABASE_SERVICE_ROLE_KEY = preflight.config.serviceRoleKey;
+      process.env.SCULRA_VAULT_KEY_V1 =
+        '1111111122222222333333334444444455555555666666667777777788888888';
+      process.env.SCULRA_VAULT_KEY_V2 =
+        '99999999aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff00000000';
+      process.env.SCULRA_REQUIRE_VAULT_KEY = 'true';
+
+      let createdCredId: string | null = null;
+
+      try {
+        const {
+          createCredentialRecord,
+          validateCredentialRecord,
+          rotateCredentialRecordKey,
+          deleteCredentialRecord,
+          getCredentialRotations,
+        } = await import('../services/db');
+        const { decryptCredentialSecret } = await import('../lib/credentials/crypto');
+
+        const syntheticSecret = `ghp_PgLifecycle_${crypto.randomUUID().replace(/-/g, '')}`;
+
+        const created = await createCredentialRecord(preflight.config.tenantA.jwt, {
+          organizationId: testOrgAId,
+          projectId: testProjectAId,
+          provider: 'GITHUB',
+          credentialType: 'GITHUB_TOKEN',
+          displayName: 'Local PG Vault Lifecycle Test',
+          secret: syntheticSecret,
+          scope: 'READ_ONLY',
+          createdBy: userAId,
+        });
+        createdCredId = created.id;
+        fixtureRegistry.recordCredentialRecord(created.id);
+
+        expect(JSON.stringify(created)).not.toContain(syntheticSecret);
+
+        // Tenant A regular user client CANNOT directly read credential_secrets (RLS service_role only)
+        const { data: leakedSecrets } = await tenantAClient
+          .from('credential_secrets')
+          .select('encrypted_data')
+          .eq('credential_id', created.id);
+        expect(leakedSecrets ?? []).toHaveLength(0);
+
+        // Tenant B cannot see Tenant A credential_records
+        const { data: crossTenantRecs } = await tenantBClient
+          .from('credential_records')
+          .select('id')
+          .eq('id', created.id);
+        expect(crossTenantRecs ?? []).toHaveLength(0);
+
+        // Service role reads encrypted envelope from PG and decrypts back to synthetic secret
+        const { data: dbSecret, error: dbSecErr } = await adminClient
+          .from('credential_secrets')
+          .select('*')
+          .eq('credential_id', created.id)
+          .single();
+        expect(dbSecErr).toBeNull();
+        expect(dbSecret.encrypted_data).not.toContain(syntheticSecret);
+        expect(
+          decryptCredentialSecret({
+            credentialId: dbSecret.credential_id,
+            encryptedData: dbSecret.encrypted_data,
+            iv: dbSecret.iv,
+            authTag: dbSecret.auth_tag,
+            keyVersion: dbSecret.key_version,
+            algorithm: dbSecret.algorithm,
+          })
+        ).toBe(syntheticSecret);
+
+        // Validation decrypts envelope & logs telemetry
+        const val = await validateCredentialRecord(preflight.config.tenantA.jwt, created.id);
+        expect(val.valid).toBe(true);
+
+        // Key rotation re-encrypts envelope to v2 & records COMPLETED rotation in PG
+        const rot = await rotateCredentialRecordKey(
+          preflight.config.tenantA.jwt,
+          created.id,
+          'v2',
+          'ADMIN',
+          userAId
+        );
+        expect(rot.status).toBe('COMPLETED');
+        expect(rot.newKeyVersion).toBe('v2');
+
+        const rotations = await getCredentialRotations(preflight.config.tenantA.jwt, created.id);
+        expect(rotations.some((r) => r.id === rot.id && r.newKeyVersion === 'v2')).toBe(true);
+
+        const { data: dbSecretV2 } = await adminClient
+          .from('credential_secrets')
+          .select('*')
+          .eq('credential_id', created.id)
+          .single();
+        expect(dbSecretV2.key_version).toBe('v2');
+        expect(dbSecretV2.encrypted_data).not.toBe(dbSecret.encrypted_data);
+        expect(
+          decryptCredentialSecret({
+            credentialId: dbSecretV2.credential_id,
+            encryptedData: dbSecretV2.encrypted_data,
+            iv: dbSecretV2.iv,
+            authTag: dbSecretV2.auth_tag,
+            keyVersion: dbSecretV2.key_version,
+            algorithm: dbSecretV2.algorithm,
+          })
+        ).toBe(syntheticSecret);
+
+        // Deletion deletes credential_records and PostgreSQL CASCADE deletes credential_secrets
+        await deleteCredentialRecord(preflight.config.tenantA.jwt, created.id);
+        createdCredId = null;
+
+        const { data: remainingSecret } = await adminClient
+          .from('credential_secrets')
+          .select('id')
+          .eq('credential_id', created.id)
+          .maybeSingle();
+        expect(remainingSecret).toBeNull();
+      } finally {
+        if (createdCredId) {
+          await adminClient.from('credential_records').delete().eq('id', createdCredId);
+        }
+        if (prevSupaUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+        else process.env.NEXT_PUBLIC_SUPABASE_URL = prevSupaUrl;
+        if (prevSupaAnon === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+        else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = prevSupaAnon;
+        if (prevSvcKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSvcKey;
+        if (prevKeyV1 === undefined) delete process.env.SCULRA_VAULT_KEY_V1;
+        else process.env.SCULRA_VAULT_KEY_V1 = prevKeyV1;
+        if (prevKeyV2 === undefined) delete process.env.SCULRA_VAULT_KEY_V2;
+        else process.env.SCULRA_VAULT_KEY_V2 = prevKeyV2;
+        if (prevReq === undefined) delete process.env.SCULRA_REQUIRE_VAULT_KEY;
+        else process.env.SCULRA_REQUIRE_VAULT_KEY = prevReq;
+      }
+    });
+
+    it('Scenario 48 (Prompt 90 Phase 5): clerk_webhook_events rejects client access via RLS/grants and production_signals isolates provider_signal_id per project', async () => {
+      if (!preflight.config?.isLocal) {
+        return;
+      }
+
+      // 1. clerk_webhook_events strictly denied for anon & authenticated clients (42501)
+      const { error: anonClerkReadErr } = await unauthenticatedClient
+        .from('clerk_webhook_events')
+        .select('svix_id')
+        .limit(1);
+      expect(anonClerkReadErr?.code).toBe('42501');
+
+      const { error: authClerkReadErr } = await tenantAClient
+        .from('clerk_webhook_events')
+        .select('svix_id')
+        .limit(1);
+      expect(authClerkReadErr?.code).toBe('42501');
+
+      // 2. Same provider_signal_id across Tenant A project and Tenant B project coexists safely without collision
+      const sharedSignalId = `sentry_shared_${crypto.randomUUID().slice(0, 8)}`;
+      const sigAId = crypto.randomUUID();
+      const sigBId = crypto.randomUUID();
+
+      try {
+        const { error: insAErr } = await adminClient.from('production_signals').insert({
+          id: sigAId,
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          provider: 'SENTRY',
+          provider_signal_id: sharedSignalId,
+          signal_type: 'ERROR',
+          severity: 'HIGH',
+          status: 'OPEN',
+          title: 'Tenant A Crash',
+          fingerprint: `fp-a-${sharedSignalId}`,
+        });
+        expect(insAErr).toBeNull();
+
+        const { error: insBErr } = await adminClient.from('production_signals').insert({
+          id: sigBId,
+          organization_id: testOrgBId,
+          project_id: testProjectBId,
+          provider: 'SENTRY',
+          provider_signal_id: sharedSignalId,
+          signal_type: 'ERROR',
+          severity: 'HIGH',
+          status: 'OPEN',
+          title: 'Tenant B Crash',
+          fingerprint: `fp-b-${sharedSignalId}`,
+        });
+        expect(insBErr).toBeNull();
+
+        // Duplicate within same project STILL rejected by unique index (project_id, provider, provider_signal_id)
+        const { error: dupWithinProjectErr } = await adminClient.from('production_signals').insert({
+          id: crypto.randomUUID(),
+          organization_id: testOrgAId,
+          project_id: testProjectAId,
+          provider: 'SENTRY',
+          provider_signal_id: sharedSignalId,
+          signal_type: 'ERROR',
+          severity: 'HIGH',
+          status: 'OPEN',
+          title: 'Tenant A Duplicate Crash',
+          fingerprint: `fp-a-dup-${sharedSignalId}`,
+        });
+        expect(dupWithinProjectErr?.code).toBe('23505');
+      } finally {
+        await adminClient.from('production_signals').delete().in('id', [sigAId, sigBId]);
       }
     });
   });

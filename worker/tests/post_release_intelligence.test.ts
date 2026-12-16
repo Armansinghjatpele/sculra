@@ -154,23 +154,27 @@ describe('Prompt 64: Post-Release QA Intelligence + Incident Correlation', () =>
     expect(sig1.providerSignalId).toBe('sentry-issue-98765');
   });
 
-  // 6. Idempotency
-  it('6. Idempotency: increments occurrenceCount rather than creating duplicates', async () => {
+  // 6. Idempotency (project-scoped)
+  it('6. Idempotency: increments occurrenceCount rather than creating duplicates and scopes dedup by project_id', async () => {
+    const eqCalls: Array<[string, any]> = [];
+    const selectChain: any = {
+      eq: vi.fn((col: string, val: any) => {
+        eqCalls.push([col, val]);
+        return selectChain;
+      }),
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: { id: 'sig-uuid-1', occurrence_count: 3 },
+        error: null,
+      }),
+    };
+    const updateChain: any = {
+      eq: vi.fn().mockImplementation(() => updateChain),
+      then: (res: any, rej: any) => Promise.resolve({ error: null }).then(res, rej),
+    };
     const mockSupabase: any = {
       from: vi.fn().mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              maybeSingle: vi.fn().mockResolvedValue({
-                data: { id: 'sig-uuid-1', occurrence_count: 3 },
-                error: null,
-              }),
-            }),
-          }),
-        }),
-        update: vi.fn().mockReturnValue({
-          eq: vi.fn().mockResolvedValue({ error: null }),
-        }),
+        select: vi.fn().mockReturnValue(selectChain),
+        update: vi.fn().mockReturnValue(updateChain),
       }),
     };
 
@@ -203,6 +207,95 @@ describe('Prompt 64: Post-Release QA Intelligence + Incident Correlation', () =>
     expect(result.accepted).toBe(true);
     expect(result.isDuplicate).toBe(true);
     expect(result.status).toBe('DUPLICATE_UPDATED');
+    expect(eqCalls).toContainEqual(['project_id', projectId]);
+    expect(eqCalls).toContainEqual(['provider_signal_id', 'sentry-100']);
+  });
+
+  it('6b. Cross-project isolation: same provider_signal_id across two projects is inserted per project without colliding', async () => {
+    const signalsStore: Array<{ id: string; project_id: string; provider: string; provider_signal_id: string; occurrence_count: number }> = [];
+    const mockDb: any = {
+      from: vi.fn((table: string) => {
+        const eqMap: Record<string, any> = {};
+        let op: 'select' | 'insert' | 'update' = 'select';
+        let insertPayload: any = null;
+        let updatePayload: any = null;
+
+        const run = async (singleMode: boolean) => {
+          if (table !== 'production_signals') return { data: singleMode ? null : [], error: null };
+          if (op === 'insert') {
+            signalsStore.push(insertPayload);
+            return { data: insertPayload, error: null };
+          }
+          if (op === 'update') {
+            signalsStore
+              .filter((r) => Object.entries(eqMap).every(([k, v]) => (r as any)[k] === v))
+              .forEach((r) => Object.assign(r, updatePayload));
+            return { error: null };
+          }
+          const found = signalsStore.filter((r) =>
+            Object.entries(eqMap).every(([k, v]) => (r as any)[k] === v)
+          );
+          return singleMode ? { data: found[0] || null, error: null } : { data: found, error: null };
+        };
+
+        const chain: any = {
+          select: vi.fn(() => chain),
+          insert: vi.fn((p: any) => {
+            op = 'insert';
+            insertPayload = p;
+            return chain;
+          }),
+          update: vi.fn((p: any) => {
+            op = 'update';
+            updatePayload = p;
+            return chain;
+          }),
+          eq: vi.fn((k: string, v: any) => {
+            eqMap[k] = v;
+            return chain;
+          }),
+          order: vi.fn(() => chain),
+          limit: vi.fn(() => chain),
+          maybeSingle: vi.fn(() => run(true)),
+          then: (res: any, rej: any) => run(false).then(res, rej),
+        };
+        return chain;
+      }),
+    };
+
+    const makeIngest = async (pid: string, oid: string) => {
+      const payload = {
+        signals: [{ title: 'DB Deadlock', providerSignalId: 'shared-sig-999', signalType: 'ERROR', severity: 'HIGH' }],
+      };
+      const rawBody = JSON.stringify(payload);
+      const hmac = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
+      return ProductionSignalWebhookIngestionService.ingest(
+        {
+          providerName: 'generic',
+          rawBody,
+          payload,
+          headers: { 'x-sculra-signature': hmac, 'x-sculra-project-id': pid },
+          webhookSecret,
+          projectId: pid,
+          organizationId: oid,
+        },
+        mockDb
+      );
+    };
+
+    const rA = await makeIngest('proj-tenant-a', 'org-tenant-a');
+    const rB = await makeIngest('proj-tenant-b', 'org-tenant-b');
+    expect(rA.accepted).toBe(true);
+    expect(rB.accepted).toBe(true);
+    expect(rA.isDuplicate).toBeFalsy();
+    expect(rB.isDuplicate).toBeFalsy();
+    expect(signalsStore).toHaveLength(2);
+
+    // Retry for project A deduplicates strictly on project A
+    const rARetry = await makeIngest('proj-tenant-a', 'org-tenant-a');
+    expect(rARetry.isDuplicate).toBe(true);
+    expect(signalsStore.find((s) => s.project_id === 'proj-tenant-a')?.occurrence_count).toBe(2);
+    expect(signalsStore.find((s) => s.project_id === 'proj-tenant-b')?.occurrence_count).toBe(1);
   });
 
   // 7. Tenant isolation

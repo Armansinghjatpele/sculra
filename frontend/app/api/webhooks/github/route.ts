@@ -6,6 +6,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServiceClient } from '@/lib/supabase';
 import {
   verifyGitHubSignature,
+  verifyGitHubSignatureWithVault,
   validatePayloadSize,
   extractDeliveryId,
   extractEventType,
@@ -32,14 +33,14 @@ export async function POST(req: NextRequest) {
     }
 
     const rawBody = await req.text();
-    if (rawBody.length > MAX_WEBHOOK_PAYLOAD_BYTES) {
+    if (Buffer.byteLength(rawBody, 'utf8') > MAX_WEBHOOK_PAYLOAD_BYTES) {
       return NextResponse.json(
         { accepted: false, error: 'Payload size exceeded 1MB ceiling.' },
         { status: 413 }
       );
     }
 
-    // 2. Extract GitHub headers
+    // 2. Extract and require GitHub delivery, event, AND HMAC signature headers BEFORE any DB lookup
     const deliveryId = extractDeliveryId(req.headers);
     const eventType = extractEventType(req.headers);
     const signatureHeader = req.headers.get('x-hub-signature-256');
@@ -48,6 +49,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         { accepted: false, error: 'Missing required GitHub headers (x-github-delivery, x-github-event).' },
         { status: 400 }
+      );
+    }
+
+    if (!signatureHeader) {
+      return NextResponse.json(
+        { accepted: false, error: 'Missing GitHub webhook signature header.' },
+        { status: 401 }
       );
     }
 
@@ -63,7 +71,40 @@ export async function POST(req: NextRequest) {
 
     const supabase = getSupabaseServiceClient();
 
-    // 3. Delivery Idempotency Check
+    // 3. Authenticate webhook BEFORE returning ping, idempotency status, or project existence oracle
+    const repoRaw = payload.repository || {};
+    const repoOwner = typeof repoRaw.owner === 'object' ? (repoRaw.owner.login || repoRaw.owner.name || '') : (repoRaw.owner || '');
+    const repoName = repoRaw.name || '';
+    const repoFullName = repoRaw.full_name || (repoOwner && repoName ? `${repoOwner}/${repoName}` : '');
+
+    const project =
+      repoOwner && repoName
+        ? await findProjectForRepository(supabase, repoOwner, repoName, repoRaw.clone_url)
+        : null;
+
+    const projectSecret = project?.ciWebhookSecret || null;
+    const globalSecret = process.env.GITHUB_WEBHOOK_SECRET || null;
+    const candidateSecret = projectSecret || globalSecret;
+
+    let signatureVerified = false;
+    if (candidateSecret) {
+      signatureVerified = project
+        ? await verifyGitHubSignatureWithVault(rawBody, signatureHeader, candidateSecret, {
+            organizationId: project.organizationId || undefined,
+            projectId: project.projectId,
+          })
+        : verifyGitHubSignature(rawBody, signatureHeader, candidateSecret);
+    }
+
+    // Uniform 401 prevents unauthenticated probing of private repository presence or delivery IDs
+    if (!signatureVerified) {
+      return NextResponse.json(
+        { accepted: false, error: 'Unauthorized: HMAC SHA-256 signature verification failed.' },
+        { status: 401 }
+      );
+    }
+
+    // 4. Delivery Idempotency Check (authenticated callers only)
     const { data: existingEvent } = await supabase
       .from('cicd_webhook_events')
       .select('id, status, campaign_id')
@@ -82,18 +123,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Ping event early return
+    // Authenticated Ping event
     if (eventType === 'ping') {
       return NextResponse.json({ message: 'pong', deliveryId }, { status: 200 });
     }
-
-    // 4. Resolve Target Project
-    const repoRaw = payload.repository || {};
-    const repoOwner = typeof repoRaw.owner === 'object' ? (repoRaw.owner.login || repoRaw.owner.name || '') : (repoRaw.owner || '');
-    const repoName = repoRaw.name || '';
-    const repoFullName = repoRaw.full_name || (repoOwner && repoName ? `${repoOwner}/${repoName}` : '');
-
-    const project = await findProjectForRepository(supabase, repoOwner, repoName, repoRaw.clone_url);
 
     if (!project) {
       return NextResponse.json(
@@ -104,24 +137,6 @@ export async function POST(req: NextRequest) {
           repository: repoFullName,
         },
         { status: 200 }
-      );
-    }
-
-    // 5. Signature Verification with Constant-Time Equality
-    const configuredSecret = project.ciWebhookSecret || process.env.GITHUB_WEBHOOK_SECRET;
-    if (!configuredSecret) {
-      console.warn(`[CI/CD Webhook Warning]: No webhook secret configured for project ${project.projectId}`);
-      return NextResponse.json(
-        { accepted: false, error: 'Server misconfiguration: Webhook secret not set for project.' },
-        { status: 500 }
-      );
-    }
-
-    const isValidSignature = verifyGitHubSignature(rawBody, signatureHeader, configuredSecret);
-    if (!isValidSignature) {
-      return NextResponse.json(
-        { accepted: false, error: 'HMAC SHA-256 signature verification failed.' },
-        { status: 401 }
       );
     }
 
@@ -206,7 +221,21 @@ export async function POST(req: NextRequest) {
       .single();
 
     if (eventInsertError) {
+      if ((eventInsertError as any).code === '23505') {
+        return NextResponse.json(
+          {
+            accepted: false,
+            status: 'already_processed',
+            deliveryId,
+          },
+          { status: 200 }
+        );
+      }
       console.error('[CI/CD Webhook]: Failed persisting event record:', eventInsertError.message);
+      return NextResponse.json(
+        { accepted: false, error: 'Failed persisting webhook event audit log.' },
+        { status: 500 }
+      );
     }
 
     // 10. Automatically Schedule QA Campaign into Distributed Queue (status = 'QUEUED')
