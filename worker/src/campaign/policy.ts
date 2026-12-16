@@ -28,14 +28,16 @@ export const DEFAULT_CAMPAIGN_POLICY: CampaignPolicyConfig = {
   defaultDomains: [
     'DISCOVERY',
     'PRODUCT',
-    'STRATEGY' as any,
     'FUNCTIONAL',
     'JOURNEY',
     'API',
     'SECURITY',
+    'AUTHORIZATION',
     'ACCESSIBILITY',
     'VISUAL',
+    'RESPONSIVE',
     'PERFORMANCE',
+    'RELIABILITY',
     'HISTORICAL',
     'RELEASE',
   ],
@@ -71,25 +73,80 @@ export function createCampaignBudget(config: Partial<CampaignConfig> = {}): Camp
   };
 }
 
-export function normalizeCampaignDomains(domains?: CampaignDomain[]): CampaignDomain[] {
-  if (!domains || domains.length === 0) {
-    return [
-      'DISCOVERY',
-      'PRODUCT',
-      'FUNCTIONAL',
-      'JOURNEY',
-      'API',
-      'SECURITY',
-      'ACCESSIBILITY',
-      'VISUAL',
-      'PERFORMANCE',
-      'HISTORICAL',
-      'RELEASE',
-    ];
+export const CANONICAL_CAMPAIGN_DOMAINS: readonly CampaignDomain[] = [
+  'DISCOVERY',
+  'PRODUCT',
+  'FUNCTIONAL',
+  'JOURNEY',
+  'API',
+  'SECURITY',
+  'AUTHORIZATION',
+  'ACCESSIBILITY',
+  'VISUAL',
+  'RESPONSIVE',
+  'PERFORMANCE',
+  'RELIABILITY',
+  'HISTORICAL',
+  'RELEASE',
+];
+
+const CANONICAL_DOMAIN_SET = new Set<string>(CANONICAL_CAMPAIGN_DOMAINS);
+
+const CAMPAIGN_DOMAIN_ALIASES: Record<string, CampaignDomain> = {
+  AUTH: 'AUTHORIZATION',
+  RBAC: 'AUTHORIZATION',
+  STRATEGY: 'FUNCTIONAL',
+  JOURNEYS: 'JOURNEY',
+  API_QA: 'API',
+  A11Y: 'ACCESSIBILITY',
+};
+
+export class CampaignDomainValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CampaignDomainValidationError';
+  }
+}
+
+export function normalizeCampaignDomains(
+  domains?: Array<CampaignDomain | string> | null,
+  options: { allowUndefinedDefault?: boolean } = { allowUndefinedDefault: true }
+): CampaignDomain[] {
+  if (domains === undefined || domains === null) {
+    if (options.allowUndefinedDefault === false) {
+      throw new CampaignDomainValidationError('At least one valid QA campaign domain must be enabled.');
+    }
+    return [...DEFAULT_CAMPAIGN_POLICY.defaultDomains];
   }
 
-  const unique = Array.from(new Set(domains.map((d) => d.toUpperCase() as CampaignDomain)));
-  return unique;
+  if (!Array.isArray(domains) || domains.length === 0) {
+    throw new CampaignDomainValidationError('At least one valid QA campaign domain must be enabled.');
+  }
+
+  const normalized: CampaignDomain[] = [];
+  const seen = new Set<CampaignDomain>();
+
+  for (const raw of domains) {
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new CampaignDomainValidationError('Campaign domain entries must be non-empty strings.');
+    }
+    const upper = raw.trim().toUpperCase().replace(/-/g, '_');
+    const canonical = CANONICAL_DOMAIN_SET.has(upper)
+      ? (upper as CampaignDomain)
+      : CAMPAIGN_DOMAIN_ALIASES[upper];
+
+    if (!canonical) {
+      throw new CampaignDomainValidationError(
+        `Unsupported campaign domain "${raw}". Supported domains: ${CANONICAL_CAMPAIGN_DOMAINS.join(', ')}.`
+      );
+    }
+    if (!seen.has(canonical)) {
+      seen.add(canonical);
+      normalized.push(canonical);
+    }
+  }
+
+  return normalized;
 }
 
 export function getObjectiveDefaultDomains(objective: CampaignObjective): CampaignDomain[] {

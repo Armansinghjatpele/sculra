@@ -792,4 +792,357 @@ describe('Execution Layer Unit Tests', () => {
       }
     );
   });
+
+  describe('9. Phase 3 — Test-Run Result Integrity & Atomic Finalization', () => {
+    function createStatefulDb(seed: {
+      test_runs?: Record<string, any>[];
+      qa_campaigns?: Record<string, any>[];
+    }) {
+      const state: Record<string, Record<string, any>[]> = {
+        test_runs: seed.test_runs || [],
+        qa_campaigns: seed.qa_campaigns || [],
+        cicd_gate_results: [],
+        projects: [],
+      };
+
+      const from = vi.fn((table: string) => {
+        const filters: Array<(row: any) => boolean> = [];
+        let op: 'select' | 'update' | 'insert' = 'select';
+        let updatePatch: any = null;
+        let insertRow: any = null;
+
+        const exec = async (singleMode: 'maybeSingle' | 'single' | 'many') => {
+          const list = state[table] || [];
+          if (op === 'insert') {
+            const added = { id: insertRow.id || 'generated-id', ...insertRow };
+            list.push(added);
+            state[table] = list;
+            return { data: singleMode === 'many' ? [added] : added, error: null };
+          }
+          if (op === 'update') {
+            const matched = list.filter((r) => filters.every((fn) => fn(r)));
+            matched.forEach((r) => Object.assign(r, updatePatch));
+            if (singleMode === 'many') return { data: matched.map((r) => ({ ...r })), error: null };
+            return { data: matched[0] ? { ...matched[0] } : null, error: null };
+          }
+          const matched = list.filter((r) => filters.every((fn) => fn(r))).map((r) => ({ ...r }));
+          if (singleMode === 'many') return { data: matched, error: null };
+          if (singleMode === 'single') {
+            return matched[0]
+              ? { data: matched[0], error: null }
+              : { data: null, error: { message: 'Not found' } };
+          }
+          return { data: matched[0] || null, error: null };
+        };
+
+        const chain: any = {
+          select: vi.fn(() => chain),
+          update: vi.fn((patch: any) => {
+            op = 'update';
+            updatePatch = patch;
+            return chain;
+          }),
+          insert: vi.fn((row: any) => {
+            op = 'insert';
+            insertRow = row;
+            return chain;
+          }),
+          eq: vi.fn((col: string, val: any) => {
+            filters.push((r) => r[col] === val);
+            return chain;
+          }),
+          in: vi.fn((col: string, vals: any[]) => {
+            filters.push((r) => vals.includes(r[col]));
+            return chain;
+          }),
+          maybeSingle: vi.fn(() => exec('maybeSingle')),
+          single: vi.fn(() => exec('single')),
+          then: (res: any, rej: any) => exec('many').then(res, rej),
+        };
+        return chain;
+      });
+
+      const rpc = vi.fn().mockResolvedValue({ data: true, error: null });
+      return { state, client: { from, rpc } as any };
+    }
+
+    it('JobRunner forwards TEST_RUN releaseScore (including 0) to JobFinalizer and omits non-existent release_verdict column', async () => {
+      const db = createStatefulDb({
+        test_runs: [
+          {
+            id: 'run-zero-1',
+            project_id: 'proj-1',
+            organization_id: 'org-1',
+            status: 'running',
+            worker_id: 'worker-z',
+            overall_score: null,
+          },
+        ],
+      });
+
+      const runner = new JobRunner(db.client);
+      const mockExecutor: any = {
+        executeTestRun: vi.fn().mockResolvedValue({
+          success: true,
+          status: 'passed',
+          releaseScore: 0,
+          releaseVerdict: 'BLOCKED',
+        }),
+      };
+
+      const res = await runner.runJob(
+        {
+          jobId: 'run-zero-1',
+          jobType: 'TEST_RUN',
+          projectId: 'proj-1',
+          status: 'RUNNING',
+          attempt: 1,
+          maxAttempts: 3,
+          workerId: 'worker-z',
+          targetUrl: 'https://example.com',
+        },
+        { executor: mockExecutor, heartbeatIntervalMs: 60000 }
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.releaseScore).toBe(0);
+      expect(db.state.test_runs[0].status).toBe('passed');
+      expect(db.state.test_runs[0].overall_score).toBe(0);
+      expect(db.state.test_runs[0]).not.toHaveProperty('release_verdict');
+    });
+
+    it('persists positive rounded integer scores cleanly via JobFinalizer', async () => {
+      const db = createStatefulDb({
+        test_runs: [
+          { id: 'run-pos', status: 'running', worker_id: 'w-1', overall_score: null },
+        ],
+      });
+      const finalizer = new JobFinalizer(db.client);
+      const out = await finalizer.finalizeJob(
+        {
+          jobId: 'run-pos',
+          jobType: 'TEST_RUN',
+          projectId: 'proj-1',
+          status: 'RUNNING',
+          attempt: 1,
+          maxAttempts: 3,
+          workerId: 'w-1',
+          targetUrl: 'https://example.com',
+        },
+        { success: true, status: 'COMPLETED', releaseScore: 91.6, releaseVerdict: 'READY' }
+      );
+
+      expect(out.success).toBe(true);
+      expect(out.conflict).toBe(false);
+      expect(db.state.test_runs[0].status).toBe('passed');
+      expect(db.state.test_runs[0].overall_score).toBe(92);
+    });
+
+    it('preserves existing persisted score if a timeout/late finalizer lacks releaseScore', async () => {
+      const db = createStatefulDb({
+        test_runs: [
+          { id: 'run-preserve', status: 'running', worker_id: 'w-1', overall_score: 77 },
+        ],
+      });
+      const finalizer = new JobFinalizer(db.client);
+      const out = await finalizer.finalizeJob(
+        {
+          jobId: 'run-preserve',
+          jobType: 'TEST_RUN',
+          projectId: 'proj-1',
+          status: 'RUNNING',
+          attempt: 1,
+          maxAttempts: 3,
+          workerId: 'w-1',
+          targetUrl: 'https://example.com',
+        },
+        { success: false, status: 'TIMEOUT', error: 'Timed out during post-score cleanup' }
+      );
+
+      expect(out.success).toBe(true);
+      expect(db.state.test_runs[0].status).toBe('failed');
+      expect(db.state.test_runs[0].overall_score).toBe(77);
+    });
+
+    it('never marks a run successful when result.success is false and supports cancellation faithfully', async () => {
+      const db = createStatefulDb({
+        test_runs: [
+          { id: 'run-fail', status: 'running', worker_id: 'w-1', overall_score: null },
+          { id: 'run-cancel', status: 'running', worker_id: 'w-1', overall_score: null },
+        ],
+      });
+      const finalizer = new JobFinalizer(db.client);
+
+      const failOut = await finalizer.finalizeJob(
+        {
+          jobId: 'run-fail',
+          jobType: 'TEST_RUN',
+          projectId: 'proj-1',
+          status: 'RUNNING',
+          attempt: 1,
+          maxAttempts: 3,
+          workerId: 'w-1',
+          targetUrl: 'https://example.com',
+        },
+        { success: false, status: 'COMPLETED', error: 'Assertion failed' }
+      );
+      expect(failOut.finalStatus).toBe('failed');
+      expect(db.state.test_runs[0].status).toBe('failed');
+
+      const cancelOut = await finalizer.finalizeJob(
+        {
+          jobId: 'run-cancel',
+          jobType: 'TEST_RUN',
+          projectId: 'proj-1',
+          status: 'RUNNING',
+          attempt: 1,
+          maxAttempts: 3,
+          workerId: 'w-1',
+          targetUrl: 'https://example.com',
+        },
+        { success: false, status: 'CANCELLED', error: 'Cancelled by user' }
+      );
+      expect(cancelOut.finalStatus).toBe('cancelled');
+      expect(db.state.test_runs[1].status).toBe('cancelled');
+    });
+
+    it('makes duplicate identical finalization idempotent while blocking late worker overwrites on cancelled/completed runs', async () => {
+      const db = createStatefulDb({
+        test_runs: [
+          { id: 'run-dup', status: 'running', worker_id: 'w-1', overall_score: null },
+          { id: 'run-cancelled', status: 'cancelled', worker_id: 'w-old', overall_score: 42 },
+        ],
+      });
+      const finalizer = new JobFinalizer(db.client);
+      const job = {
+        jobId: 'run-dup',
+        jobType: 'TEST_RUN' as const,
+        projectId: 'proj-1',
+        status: 'RUNNING' as const,
+        attempt: 1,
+        maxAttempts: 3,
+        workerId: 'w-1',
+        targetUrl: 'https://example.com',
+      };
+
+      const first = await finalizer.finalizeJob(job, { success: true, status: 'COMPLETED', releaseScore: 88 });
+      expect(first.success).toBe(true);
+      expect(first.conflict).toBe(false);
+
+      // Duplicate identical repeat finalization -> idempotent success without error or score loss
+      const repeat = await finalizer.finalizeJob(job, { success: true, status: 'COMPLETED', releaseScore: 88 });
+      expect(repeat.success).toBe(true);
+      expect(repeat.conflict).toBe(false);
+      expect(repeat.idempotent).toBe(true);
+      expect(db.state.test_runs[0].status).toBe('passed');
+      expect(db.state.test_runs[0].overall_score).toBe(88);
+
+      // Conflicting overwrite attempt against already passed run -> conflict
+      const conflictFail = await finalizer.finalizeJob(job, { success: false, status: 'FAILED', releaseScore: 10 });
+      expect(conflictFail.success).toBe(false);
+      expect(conflictFail.conflict).toBe(true);
+      expect(db.state.test_runs[0].status).toBe('passed');
+      expect(db.state.test_runs[0].overall_score).toBe(88);
+
+      // Late worker cannot overwrite already cancelled run or its score
+      const lateOverwrite = await finalizer.finalizeJob(
+        { ...job, jobId: 'run-cancelled', workerId: 'w-old' },
+        { success: true, status: 'COMPLETED', releaseScore: 100 }
+      );
+      expect(lateOverwrite.success).toBe(false);
+      expect(lateOverwrite.conflict).toBe(true);
+      expect(db.state.test_runs[1].status).toBe('cancelled');
+      expect(db.state.test_runs[1].overall_score).toBe(42);
+    });
+
+    it('CAMPAIGN runner records cancelled companion test_runs when cancelled and propagates measured campaign score when completed', async () => {
+      const db = createStatefulDb({
+        qa_campaigns: [
+          {
+            id: 'camp-ok',
+            project_id: 'proj-1',
+            status: 'RUNNING',
+            worker_id: 'w-c',
+            test_run_id: 'run-comp-ok',
+            configuration: {},
+            budget: {},
+            objective: 'release_readiness',
+          },
+          {
+            id: 'camp-cancel',
+            project_id: 'proj-1',
+            status: 'RUNNING',
+            worker_id: 'w-c',
+            test_run_id: 'run-comp-cancel',
+            configuration: {},
+            budget: {},
+            objective: 'release_readiness',
+          },
+        ],
+        test_runs: [
+          { id: 'run-comp-ok', status: 'running', worker_id: 'w-c', overall_score: null },
+          { id: 'run-comp-cancel', status: 'running', worker_id: 'w-c', overall_score: null },
+        ],
+      });
+
+      const runner = new JobRunner(db.client);
+      const okOutcome = await runner.runJob(
+        {
+          jobId: 'camp-ok',
+          jobType: 'CAMPAIGN',
+          projectId: 'proj-1',
+          status: 'RUNNING',
+          attempt: 1,
+          maxAttempts: 3,
+          workerId: 'w-c',
+          testRunId: 'run-comp-ok',
+          targetUrl: 'https://example.com',
+        },
+        {
+          heartbeatIntervalMs: 60000,
+          campaignExecutor: {
+            execute: vi.fn().mockResolvedValue({
+              success: true,
+              status: 'COMPLETED',
+              summary: { releaseAssessment: { overallScore: 95, recommendation: 'READY' } },
+            }),
+          },
+        } as any
+      );
+      expect(okOutcome.success).toBe(true);
+      expect(okOutcome.releaseScore).toBe(95);
+      expect(db.state.test_runs[0].status).toBe('passed');
+      expect(db.state.test_runs[0].overall_score).toBe(95);
+
+      const cancelToken = { isCancelled: true };
+      const cancelOutcome = await runner.runJob(
+        {
+          jobId: 'camp-cancel',
+          jobType: 'CAMPAIGN',
+          projectId: 'proj-1',
+          status: 'RUNNING',
+          attempt: 1,
+          maxAttempts: 3,
+          workerId: 'w-c',
+          testRunId: 'run-comp-cancel',
+          targetUrl: 'https://example.com',
+        },
+        {
+          cancellationToken: cancelToken,
+          heartbeatIntervalMs: 60000,
+          campaignExecutor: {
+            execute: vi.fn().mockResolvedValue({
+              success: false,
+              status: 'CANCELLED',
+              summary: { status: 'CANCELLED' },
+            }),
+          },
+        } as any
+      );
+      expect(cancelOutcome.success).toBe(false);
+      expect(cancelOutcome.status).toBe('CANCELLED');
+      expect(db.state.test_runs[1].status).toBe('cancelled');
+      expect(db.state.qa_campaigns[1].status).toBe('CANCELLED');
+    });
+  });
 });

@@ -11,6 +11,7 @@ import {
 } from './types';
 import { TargetSelector } from './target-selector';
 import { SourceCapability } from '../sources/types';
+import { normalizeCampaignDomains, CampaignDomainValidationError } from './policy';
 
 export class AutonomousCampaignPlanner {
   /**
@@ -24,7 +25,16 @@ export class AutonomousCampaignPlanner {
     customCapabilities?: SourceCapability[]
   ): CampaignTask[] {
     const tasks: CampaignTask[] = [];
-    const activeDomains = new Set(config.domains || []);
+    const rawDomains =
+      config.domains !== undefined
+        ? config.domains
+        : (config as any).enabledDomains;
+    const normalizedDomains = normalizeCampaignDomains(rawDomains, {
+      allowUndefinedDefault: false,
+    });
+    const activeDomains = new Set<CampaignDomain>(normalizedDomains);
+    const effectiveRoles =
+      config.roles !== undefined ? config.roles : ['ANONYMOUS'];
     const capabilities = customCapabilities || config.capabilities;
 
     const isCapUnavailable = (key: string) => {
@@ -92,7 +102,7 @@ export class AutonomousCampaignPlanner {
 
     // 3. Stage 3: Auth & Role Context
     let authTaskId: string | undefined;
-    if (activeDomains.has('AUTHORIZATION') && config.roles && config.roles.length > 0) {
+    if (activeDomains.has('AUTHORIZATION') && effectiveRoles && effectiveRoles.length > 0) {
       authTaskId = createTaskId('auth', 'roles');
       tasks.push({
         id: authTaskId,
@@ -378,6 +388,12 @@ export class AutonomousCampaignPlanner {
         status: 'QUEUED',
         retryCount: 0,
       });
+    }
+
+    if (tasks.length === 0) {
+      throw new CampaignDomainValidationError(
+        `Campaign planning yielded zero executable tasks for domains: ${normalizedDomains.join(', ')}.`
+      );
     }
 
     // Sort tasks in initial scheduling order: highest priority first, with DAG dependencies respected

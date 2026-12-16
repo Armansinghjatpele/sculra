@@ -1,29 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@clerk/nextjs/server';
-import { getProject, createCampaign, getProjectCampaigns } from '@/services/db';
+import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
+import { createCampaign, getProjectCampaigns } from '@/services/db';
+import { normalizeCampaignDomains } from '@/lib/campaigns/domains';
 import { validateTestUrl } from '../../../../shared/utils/security';
 
 export async function POST(req: NextRequest) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized user access. Please sign in.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Failed retrieving session authentication token.' },
-        { status: 401 }
-      );
-    }
-
     const body = await req.json().catch(() => ({}));
-    const { projectId, name, objective, enabledDomains, budget, adaptiveInsertion, minReleaseScoreThreshold, targetUrl: explicitUrl, targetRole } = body;
+    const {
+      projectId,
+      name,
+      objective,
+      enabledDomains,
+      domains,
+      budget,
+      adaptiveInsertion,
+      minReleaseScoreThreshold,
+      targetUrl: explicitUrl,
+      targetRole,
+    } = body;
 
     if (!projectId) {
       return NextResponse.json(
@@ -32,13 +27,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const project = await getProject(token, projectId);
-    if (!project) {
-      return NextResponse.json(
-        { success: false, error: 'Project not found or access denied in this workspace scope.' },
-        { status: 404 }
-      );
-    }
+    const { authContext, project } = await requireProjectPermission(
+      req,
+      projectId,
+      PERMISSIONS.CAMPAIGNS_CREATE
+    );
 
     const targetUrl = explicitUrl || project.url;
     if (!targetUrl) {
@@ -56,23 +49,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const requestedDomains = domains !== undefined ? domains : enabledDomains;
+    const canonicalDomains = normalizeCampaignDomains(requestedDomains, {
+      allowUndefinedDefault: true,
+    });
+
     const campaignConfig = {
       name: name || `${project.name} — Autonomous QA Campaign`,
       objective: objective || 'RELEASE_GATE',
-      enabledDomains: enabledDomains || [
-        'discovery',
-        'product',
-        'strategy',
-        'journey',
-        'visual',
-        'auth',
-        'api',
-        'security',
-        'performance',
-        'accessibility',
-        'historical',
-        'release',
-      ],
+      domains: canonicalDomains,
+      enabledDomains: canonicalDomains,
       targetUrl,
       targetRole,
       budget: {
@@ -87,7 +73,7 @@ export async function POST(req: NextRequest) {
       branch: project.branch || 'main',
     };
 
-    const campaign = await createCampaign(token, projectId, campaignConfig);
+    const campaign = await createCampaign(authContext.clerkToken, projectId, campaignConfig);
 
     return NextResponse.json(
       {
@@ -101,30 +87,13 @@ export async function POST(req: NextRequest) {
     console.error('[API Campaigns POST Error]:', err);
     return NextResponse.json(
       { success: false, error: err.message || 'Internal server error while initializing campaign.' },
-      { status: 500 }
+      { status: err.statusCode || 500 }
     );
   }
 }
 
 export async function GET(req: NextRequest) {
   try {
-    const { userId, getToken } = await auth();
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'Unauthorized user access. Please sign in.' },
-        { status: 401 }
-      );
-    }
-
-    const token = await getToken();
-    if (!token) {
-      return NextResponse.json(
-        { success: false, error: 'Failed retrieving session authentication token.' },
-        { status: 401 }
-      );
-    }
-
     const { searchParams } = new URL(req.url);
     const projectId = searchParams.get('projectId');
 
@@ -135,13 +104,19 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const campaigns = await getProjectCampaigns(token, projectId);
+    const { authContext } = await requireProjectPermission(
+      req,
+      projectId,
+      PERMISSIONS.CAMPAIGNS_READ
+    );
+
+    const campaigns = await getProjectCampaigns(authContext.clerkToken, projectId);
     return NextResponse.json({ success: true, campaigns });
   } catch (err: any) {
     console.error('[API Campaigns GET Error]:', err);
     return NextResponse.json(
       { success: false, error: err.message || 'Failed fetching QA campaigns.' },
-      { status: 500 }
+      { status: err.statusCode || 500 }
     );
   }
 }

@@ -20,6 +20,10 @@ import {
   CampaignTarget,
   CampaignTaskResult,
   CampaignProgressCalculator,
+  CampaignExecutor,
+  CANONICAL_CAMPAIGN_DOMAINS,
+  CampaignDomainValidationError,
+  normalizeCampaignDomains,
 } from '../src/campaign';
 import { ApplicationMap } from '../src/types';
 import { ProductModel } from '../src/product';
@@ -686,6 +690,113 @@ describe('Autonomous QA Control Plane & Campaign Engine Unit Suite', () => {
       expect(record.type).toBe('campaign_task_result');
       expect(record.title).toContain('VISUAL');
       expect(record.metadata?.target?.identifier).toBe('/dashboard');
+    });
+  });
+
+  describe('9. Phase 4 — Campaign Domain Normalization & Non-Empty Planning', () => {
+    it('normalizes lowercase domains and UI aliases across all 14 canonical CampaignDomains without 0-task regressions', () => {
+      const normalized = normalizeCampaignDomains([
+        'discovery',
+        'product',
+        'strategy',
+        'journey',
+        'visual',
+        'auth',
+        'api',
+        'security',
+        'performance',
+        'accessibility',
+        'responsive',
+        'reliability',
+        'historical',
+        'release',
+      ] as any);
+
+      expect(normalized).toContain('DISCOVERY');
+      expect(normalized).toContain('AUTHORIZATION');
+      expect(normalized).toContain('FUNCTIONAL');
+      expect(normalized).toHaveLength(14);
+
+      const tasks = AutonomousCampaignPlanner.planCampaign(
+        'camp-p4-1',
+        targetUrl,
+        {
+          objective: 'release_readiness',
+          domains: normalized,
+          roles: ['ANONYMOUS', 'MEMBER'],
+        },
+        [
+          {
+            id: 't-home',
+            type: 'PAGE',
+            identifier: '/',
+            url: targetUrl,
+            businessCriticality: 'CRITICAL',
+            strategyScore: 95,
+          },
+          {
+            id: 't-api',
+            type: 'ENDPOINT',
+            identifier: '/api/health',
+            url: `${targetUrl}/api/health`,
+            businessCriticality: 'HIGH',
+            strategyScore: 80,
+          },
+        ]
+      );
+
+      expect(tasks.length).toBeGreaterThanOrEqual(11);
+      expect(tasks.some((t) => t.domain === 'DISCOVERY')).toBe(true);
+      expect(tasks.some((t) => t.domain === 'AUTHORIZATION')).toBe(true);
+      expect(tasks.some((t) => t.domain === 'FUNCTIONAL')).toBe(true);
+      expect(tasks.some((t) => t.domain === 'RELEASE')).toBe(true);
+    });
+
+    it('rejects empty domain lists and invalid domain names instead of silent 0-task success', () => {
+      expect(() =>
+        AutonomousCampaignPlanner.planCampaign(
+          'camp-p4-empty',
+          targetUrl,
+          { objective: 'custom', domains: [] },
+          []
+        )
+      ).toThrow(CampaignDomainValidationError);
+
+      expect(() =>
+        AutonomousCampaignPlanner.planCampaign(
+          'camp-p4-bad',
+          targetUrl,
+          { objective: 'custom', domains: ['nonexistent_domain' as any] },
+          []
+        )
+      ).toThrow(/Unsupported campaign domain/);
+    });
+
+    it('CampaignExecutor normalizes legacy lowercase enabledDomains in DB configs into canonical domains', () => {
+      const exec = new CampaignExecutor({
+        campaignId: 'camp-legacy-cfg',
+        projectId: 'proj-1',
+        targetUrl,
+        objective: 'release_readiness',
+        config: {
+          enabledDomains: ['discovery', 'auth', 'strategy', 'release'],
+        } as any,
+      });
+
+      const cfg = (exec as any).stateManager.rawState.config as CampaignConfig;
+      expect(cfg.domains).toEqual(['DISCOVERY', 'AUTHORIZATION', 'FUNCTIONAL', 'RELEASE']);
+
+      const tasks = AutonomousCampaignPlanner.planCampaign(
+        'camp-legacy-cfg',
+        targetUrl,
+        cfg,
+        []
+      );
+      expect(tasks.some((t) => t.domain === 'DISCOVERY')).toBe(true);
+      expect(tasks.some((t) => t.domain === 'AUTHORIZATION')).toBe(true);
+      expect(tasks.some((t) => t.domain === 'FUNCTIONAL')).toBe(true);
+      expect(tasks.some((t) => t.domain === 'RELEASE')).toBe(true);
+      expect(CANONICAL_CAMPAIGN_DOMAINS).toHaveLength(14);
     });
   });
 });

@@ -299,7 +299,8 @@ describe('Production Onboarding & First Real QA Run Worker Execution (Prompt 65)
 
       expect(persistedPayload).not.toBeNull();
       expect(persistedPayload.overall_score).toBe(84);
-      expect(persistedPayload.release_verdict).toBe('READY');
+      // test_runs table has no release_verdict column in PostgreSQL schema; omit it to avoid PGRST204 update errors
+      expect(persistedPayload).not.toHaveProperty('release_verdict');
     });
   });
 

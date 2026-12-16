@@ -76,10 +76,17 @@ export class CampaignPersistenceManager {
     if (updates.startedAt) payload.started_at = updates.startedAt;
     if (updates.completedAt) payload.completed_at = updates.completedAt;
 
-    const { error } = await this.supabase
+    let query: any = this.supabase
       .from('qa_campaigns')
       .update(payload)
       .eq('id', campaignId);
+
+    // Guard against overwriting terminal campaign states (COMPLETED, FAILED, CANCELLED)
+    if (query && typeof query.in === 'function') {
+      query = query.in('status', ['QUEUED', 'PLANNING', 'READY', 'RUNNING', 'PAUSED', 'CANCELLING']);
+    }
+
+    const { error } = await query;
 
     if (error) {
       console.error('[CampaignPersistence] updateCampaign error:', error.message);

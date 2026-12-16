@@ -56,7 +56,13 @@ export class JobExecutor {
   async executeTestRun(
     testRunId: string,
     cancellationToken?: CancellationToken
-  ): Promise<{ success: boolean; status: string; error?: string }> {
+  ): Promise<{
+    success: boolean;
+    status: string;
+    error?: string;
+    releaseScore?: number;
+    releaseVerdict?: string;
+  }> {
     const logger = new WorkerLogger(testRunId);
     logger.log('job_execution_initiated');
 
@@ -875,17 +881,30 @@ export class JobExecutor {
       logger.error('release_scoring_error', { message: scoringErr.message });
     }
 
-    // 7. Update Test Run Final Status and Overall Score
-    await this.updateTestRunState(testRunId, result.status, {
+    const measuredScore =
+      assessment &&
+      typeof assessment.overallScore === 'number' &&
+      Number.isFinite(assessment.overallScore)
+        ? Math.max(0, Math.min(100, Math.round(assessment.overallScore)))
+        : undefined;
+
+    // 7. Update Test Run Final Status and Overall Score (guarded against overwriting terminal/cancelled runs)
+    const runFinalFields: Record<string, any> = {
       completed_at: completedAt,
       duration_ms: result.durationMs,
-      overall_score: assessment ? assessment.overallScore : null,
-    });
+    };
+    if (measuredScore !== undefined) {
+      runFinalFields.overall_score = measuredScore;
+    } else if (result.status !== 'cancelled') {
+      runFinalFields.overall_score = null;
+    }
+
+    await this.updateTestRunState(testRunId, result.status, runFinalFields);
 
     logger.log('job_execution_finished', {
       finalStatus: result.status,
       durationMs: result.durationMs,
-      overallScore: assessment ? assessment.overallScore : null,
+      overallScore: measuredScore ?? null,
       recommendation: assessment ? assessment.recommendation : 'N/A',
     });
 
@@ -893,6 +912,8 @@ export class JobExecutor {
       success: result.status === 'passed',
       status: result.status,
       error: result.failureReason,
+      releaseScore: measuredScore,
+      releaseVerdict: assessment?.recommendation,
     };
   }
 
@@ -977,7 +998,7 @@ export class JobExecutor {
   ) {
     if (!this.supabase) return;
     try {
-      await this.supabase
+      let query: any = this.supabase
         .from('test_runs')
         .update({
           status,
@@ -985,6 +1006,13 @@ export class JobExecutor {
           ...additionalFields,
         })
         .eq('id', testRunId);
+
+      // Guard against overwriting an already completed/failed/cancelled run
+      if (query && typeof query.in === 'function') {
+        query = query.in('status', ['queued', 'running']);
+      }
+
+      await query;
     } catch (err) {
       console.error(`[JobExecutor]: Failed updating test run state to ${status}`, err);
     }

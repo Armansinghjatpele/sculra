@@ -191,25 +191,42 @@ export class JobRunner {
           const finalStatus: ExecutionJobStatus =
             token.isCancelled
               ? (isTimedOut ? 'TIMEOUT' : 'CANCELLED')
-              : (campResult.success ? 'COMPLETED' : 'FAILED');
+              : (campResult.success && campResult.status !== 'CANCELLED' ? 'COMPLETED' : campResult.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED');
 
-          // Update companion test_runs record if created
+          const rawCampScore =
+            campResult.summary?.releaseAssessment?.overallScore ??
+            (campResult.summary as any)?.overallScore;
+          const measuredCampScore =
+            typeof rawCampScore === 'number' && Number.isFinite(rawCampScore)
+              ? Math.max(0, Math.min(100, Math.round(rawCampScore)))
+              : undefined;
+
+          // Update companion test_runs record if created (strictly guarded against overwriting terminal/cancelled runs)
           if (this.supabase && testRunId) {
             try {
-              const testRunStatus = campResult.success ? 'passed' : 'failed';
-              await this.supabase
+              const testRunStatus =
+                finalStatus === 'CANCELLED'
+                  ? 'cancelled'
+                  : finalStatus === 'COMPLETED' && campResult.success
+                  ? 'passed'
+                  : 'failed';
+              const companionUpdate: Record<string, any> = {
+                status: testRunStatus,
+                completed_at: new Date().toISOString(),
+              };
+              if (measuredCampScore !== undefined) {
+                companionUpdate.overall_score = measuredCampScore;
+              } else if (finalStatus !== 'CANCELLED' && finalStatus !== 'TIMEOUT') {
+                companionUpdate.overall_score = null;
+              }
+              let companionQuery: any = this.supabase
                 .from('test_runs')
-                .update({
-                  status: testRunStatus,
-                  completed_at: new Date().toISOString(),
-                  overall_score:
-                    typeof campResult.summary?.releaseAssessment?.overallScore === 'number'
-                      ? campResult.summary.releaseAssessment.overallScore
-                      : typeof (campResult.summary as any)?.overallScore === 'number'
-                      ? (campResult.summary as any).overallScore
-                      : null,
-                })
+                .update(companionUpdate)
                 .eq('id', testRunId);
+              if (companionQuery && typeof companionQuery.in === 'function') {
+                companionQuery = companionQuery.in('status', ['queued', 'running']);
+              }
+              await companionQuery;
             } catch (err: any) {
               this.logger.warn(`Failed to finalize companion test_runs: ${err?.message}`);
             }
@@ -306,11 +323,18 @@ export class JobRunner {
           }
 
           return {
-            success: campResult.success && !token.isCancelled,
+            success: finalStatus === 'COMPLETED' && !token.isCancelled,
             status: finalStatus,
             summary: campResult.summary,
+            releaseScore: measuredCampScore,
+            releaseVerdict: campResult.summary?.releaseAssessment?.recommendation,
             error: campResult.error,
-            errorCode: campResult.error ? 'CAMPAIGN_EXECUTION_FAILED' : undefined,
+            errorCode:
+              finalStatus === 'CANCELLED'
+                ? 'SHUTDOWN_CANCELLED'
+                : campResult.error || finalStatus !== 'COMPLETED'
+                ? 'CAMPAIGN_EXECUTION_FAILED'
+                : undefined,
           };
         } else {
           // TEST_RUN
@@ -322,16 +346,24 @@ export class JobRunner {
             });
 
           const testResult = await executor.executeTestRun(job.jobId, token);
+          const isExplicitCancel = token.isCancelled || testResult.status === 'cancelled';
           const finalStatus: ExecutionJobStatus =
-            token.isCancelled
+            isExplicitCancel
               ? (isTimedOut ? 'TIMEOUT' : 'CANCELLED')
               : (testResult.success ? 'COMPLETED' : 'FAILED');
 
           return {
-            success: testResult.success && !token.isCancelled,
+            success: testResult.success && !isExplicitCancel,
             status: finalStatus,
+            releaseScore: testResult.releaseScore,
+            releaseVerdict: testResult.releaseVerdict,
             error: testResult.error,
-            errorCode: testResult.error ? 'TEST_RUN_EXECUTION_FAILED' : undefined,
+            errorCode:
+              finalStatus === 'CANCELLED'
+                ? 'SHUTDOWN_CANCELLED'
+                : testResult.error
+                ? 'TEST_RUN_EXECUTION_FAILED'
+                : undefined,
           };
         }
       })();

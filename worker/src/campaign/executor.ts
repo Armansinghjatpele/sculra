@@ -15,6 +15,8 @@ import {
   CampaignDomain,
 } from './types';
 import { CampaignBudgetManager } from './budget';
+import { normalizeCampaignDomains } from './policy';
+import { attachPlaywrightSsrfGuard, resolveSafeAllowLocalhost } from '../security/playwright-guard';
 import { CampaignStateManager } from './state';
 import { CampaignDependencyGraph } from './dependency-graph';
 import { AutonomousCampaignPlanner } from './planner';
@@ -83,21 +85,18 @@ export class CampaignExecutor {
     this.logger = new WorkerLogger(options.campaignId, options.projectId);
 
     const objective = options.objective || options.config?.objective || 'release_readiness';
+    const rawConfiguredDomains =
+      options.config?.domains !== undefined
+        ? options.config.domains
+        : (options.config as any)?.enabledDomains;
+    const normalizedDomains = normalizeCampaignDomains(rawConfiguredDomains, {
+      allowUndefinedDefault: true,
+    });
+
     const config: CampaignConfig = {
+      ...options.config,
       objective,
-      domains: options.config?.domains || [
-        'DISCOVERY',
-        'PRODUCT',
-        'FUNCTIONAL',
-        'JOURNEY',
-        'API',
-        'SECURITY',
-        'ACCESSIBILITY',
-        'VISUAL',
-        'PERFORMANCE',
-        'HISTORICAL',
-        'RELEASE',
-      ],
+      domains: normalizedDomains,
       environment: options.config?.environment,
       branch: options.config?.branch,
       viewports: options.config?.viewports || ['desktop', 'tablet', 'mobile'],
@@ -106,7 +105,6 @@ export class CampaignExecutor {
       maxTasks: options.config?.maxTasks || 100,
       maxConcurrentTasks: options.config?.maxConcurrentTasks || 4,
       targetUrl: options.targetUrl,
-      ...options.config,
     };
 
     this.budgetManager = new CampaignBudgetManager(config);
@@ -159,9 +157,21 @@ export class CampaignExecutor {
         context = await browser.newContext({
           viewport: { width: 1280, height: 720 },
         });
+        await attachPlaywrightSsrfGuard(context, {
+          allowLocalhost: resolveSafeAllowLocalhost(
+            (this.options.config as any)?.allowLocalhost,
+            targetUrl
+          ),
+        });
         page = await context.newPage();
       } else {
         context = page.context();
+        await attachPlaywrightSsrfGuard(context, {
+          allowLocalhost: resolveSafeAllowLocalhost(
+            (this.options.config as any)?.allowLocalhost,
+            targetUrl
+          ),
+        });
       }
 
       // 2.5 Change Intelligence & Multi-Environment Analysis (Prompt 61 / 61A)
@@ -340,6 +350,10 @@ export class CampaignExecutor {
         this.stateManager.rawState.config,
         initialTargets
       );
+
+      if (plannedTasks.length === 0) {
+        throw new Error('Campaign planning produced zero executable tasks.');
+      }
 
       // Apply change intelligence decisions to planned tasks
       if (changeAnalysis?.decisions && changeAnalysis.decisions.length > 0) {
