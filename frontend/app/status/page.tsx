@@ -4,13 +4,35 @@ import { Navbar } from '@/components/Navbar';
 import { Footer } from '@/components/Footer';
 import { Container, Section, Stack, Grid } from '@/components/LayoutPrimitives';
 import { StatusCardWidget } from '@/components/DashboardWidgets';
+import { getPlatformHealthStatus, ComponentHealthState } from '@/lib/observability/health';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
   title: 'System Uptime Status - Sculra',
-  description: 'Uptime checks for Sculra API systems, testing runner clusters, and databases.',
+  description: 'Live health checks for Sculra web API, database connectivity, and background QA workers.',
 };
 
-export default function StatusPage() {
+function mapHealthToCardStatus(
+  state: ComponentHealthState | 'configured'
+): 'operational' | 'degraded' | 'failed' | 'unconfigured' {
+  switch (state) {
+    case 'ok':
+    case 'configured':
+      return 'operational';
+    case 'degraded':
+      return 'degraded';
+    case 'unavailable':
+      return 'failed';
+    case 'unconfigured':
+    default:
+      return 'unconfigured';
+  }
+}
+
+export default async function StatusPage() {
+  const health = await getPlatformHealthStatus();
+
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
       <Navbar />
@@ -22,15 +44,27 @@ export default function StatusPage() {
               <div>
                 <h1 className="text-3xl font-extrabold tracking-tight">System Status</h1>
                 <p className="text-sm text-muted-foreground mt-2">
-                  Realtime uptime monitors for our dashboard operations and test execution grids.
+                  Live dependency checks measured at {new Date(health.timestamp).toUTCString()}.
                 </p>
               </div>
 
               <Grid cols={1} gap={16}>
-                <StatusCardWidget title="Express API Server" status="operational" />
-                <StatusCardWidget title="Playwright Browser Runner Cluster" status="operational" />
-                <StatusCardWidget title="Supabase DB & Storage Buckets" status="operational" />
-                <StatusCardWidget title="AI Agents Inference API Pipeline" status="operational" />
+                <StatusCardWidget
+                  title="Web Application & API Routes (Next.js App Router)"
+                  status={mapHealthToCardStatus(health.checks.api)}
+                />
+                <StatusCardWidget
+                  title="Supabase PostgreSQL & Private Evidence Storage"
+                  status={mapHealthToCardStatus(health.checks.database)}
+                />
+                <StatusCardWidget
+                  title="Playwright Background Execution Worker (/ready)"
+                  status={mapHealthToCardStatus(health.checks.worker)}
+                />
+                <StatusCardWidget
+                  title="Error Monitoring & Telemetry Pipeline (Sentry)"
+                  status={mapHealthToCardStatus(health.checks.telemetry)}
+                />
               </Grid>
             </Stack>
           </Container>

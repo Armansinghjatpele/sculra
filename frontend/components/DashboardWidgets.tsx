@@ -232,12 +232,13 @@ export function StatusCardWidget({
   status,
 }: {
   title: string;
-  status: 'operational' | 'degraded' | 'failed';
+  status: 'operational' | 'degraded' | 'failed' | 'unconfigured';
 }) {
   const statusConfig = {
     operational: { color: 'bg-success', label: 'Operational', var: 'success' as const },
     degraded: { color: 'bg-warning', label: 'Performance Degraded', var: 'warning' as const },
     failed: { color: 'bg-danger', label: 'System Outage', var: 'danger' as const },
+    unconfigured: { color: 'bg-zinc-500', label: 'Not Configured', var: 'secondary' as const },
   };
 
   const cfg = statusConfig[status];
