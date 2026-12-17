@@ -212,6 +212,7 @@ export interface TestEvidence {
   message?: string;
   metadata?: Record<string, any>;
   storagePath?: string;
+  signedUrl?: string | null;
   createdAt: string;
 }
 

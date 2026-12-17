@@ -12,6 +12,7 @@ import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/com
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/Tabs';
 import { TestRun, TestEvidence, Issue, QASignalRecord } from '@/lib/demoData';
 import { IssueList } from '@/components/IssueList';
+import { sanitizeEvidenceImageUrl } from '@/lib/storage/evidence-url';
 import { formatPerformanceScore, formatPerformanceMetric, formatTargetsEvaluated } from '@/lib/performanceUtils';
 import { formatAccessibilityScore, getAccessibilityScoreColor, getAccessibilitySeverityBadge } from '@/lib/accessibilityUtils';
 import {
@@ -39,6 +40,8 @@ export default function TestRunDetailPage({ params }: TestRunDetailPageProps) {
   const [cancelling, setCancelling] = React.useState(false);
   const [activeTab, setActiveTab] = React.useState('overview');
   const [selectedScreenshot, setSelectedScreenshot] = React.useState<string | null>(null);
+  const [refreshedEvidenceUrls, setRefreshedEvidenceUrls] = React.useState<Record<string, string>>({});
+  const retriedEvidenceRef = React.useRef<Set<string>>(new Set());
   const [expandedPageUrl, setExpandedPageUrl] = React.useState<string | null>(null);
   const [expandedJourneyId, setExpandedJourneyId] = React.useState<string | null>(null);
 
@@ -92,6 +95,29 @@ export default function TestRunDetailPage({ params }: TestRunDetailPageProps) {
       setCancelling(false);
     }
   };
+
+  const handleRefreshScreenshotUrl = React.useCallback(
+    async (evidenceId: string) => {
+      if (retriedEvidenceRef.current.has(evidenceId)) {
+        return;
+      }
+      retriedEvidenceRef.current.add(evidenceId);
+      try {
+        const res = await fetch(`/api/test-runs/${testRunId}/evidence/${evidenceId}`);
+        if (!res.ok) return;
+        const payload = await res.json();
+        const safeUrl = sanitizeEvidenceImageUrl(payload?.signedUrl, {
+          allowBoundedInline: false,
+        });
+        if (safeUrl) {
+          setRefreshedEvidenceUrls((prev) => ({ ...prev, [evidenceId]: safeUrl }));
+        }
+      } catch {
+        // Non-fatal: fall back to metadata state
+      }
+    },
+    [testRunId]
+  );
 
   if (loading) {
     return (
@@ -2084,35 +2110,48 @@ export default function TestRunDetailPage({ params }: TestRunDetailPageProps) {
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                {screenshots.map((s) => (
-                  <Card key={s.id} className="glass-panel overflow-hidden">
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-xs font-semibold text-foreground truncate">{s.title}</CardTitle>
-                      <CardDescription className="font-mono text-3xs">{s.url}</CardDescription>
-                    </CardHeader>
-                    <CardContent className="p-4 pt-0">
-                      {s.message ? (
-                        <div
-                          className="relative rounded-lg overflow-hidden border border-white/10 bg-zinc-950 cursor-pointer group"
-                          onClick={() => setSelectedScreenshot(s.message || null)}
-                        >
-                          <img
-                            src={s.message}
-                            alt={s.title}
-                            className="w-full h-auto max-h-80 object-contain mx-auto transition-transform duration-200 group-hover:scale-[1.02]"
-                          />
-                          <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-mono font-bold">
-                            Click to Expand
+                {screenshots.map((s) => {
+                  const candidateUrl =
+                    refreshedEvidenceUrls[s.id] ??
+                    s.signedUrl ??
+                    (s.storagePath?.startsWith('inline://') ? s.message : null);
+                  const displayUrl = sanitizeEvidenceImageUrl(candidateUrl, {
+                    allowBoundedInline: true,
+                  });
+
+                  return (
+                    <Card key={s.id} className="glass-panel overflow-hidden">
+                      <CardHeader className="pb-2">
+                        <CardTitle className="text-xs font-semibold text-foreground truncate">{s.title}</CardTitle>
+                        <CardDescription className="font-mono text-3xs">{s.url}</CardDescription>
+                      </CardHeader>
+                      <CardContent className="p-4 pt-0">
+                        {displayUrl ? (
+                          <div
+                            className="relative rounded-lg overflow-hidden border border-white/10 bg-zinc-950 cursor-pointer group"
+                            onClick={() => setSelectedScreenshot(displayUrl)}
+                          >
+                            <img
+                              src={displayUrl}
+                              alt={s.title}
+                              onError={() => handleRefreshScreenshotUrl(s.id)}
+                              className="w-full h-auto max-h-80 object-contain mx-auto transition-transform duration-200 group-hover:scale-[1.02]"
+                            />
+                            <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-mono font-bold">
+                              Click to Expand
+                            </div>
                           </div>
-                        </div>
-                      ) : (
-                        <div className="p-8 text-center text-3xs text-muted-foreground font-mono">
-                          Saved to {s.storagePath}
-                        </div>
-                      )}
-                    </CardContent>
-                  </Card>
-                ))}
+                        ) : (
+                          <div className="p-8 text-center text-3xs text-muted-foreground font-mono">
+                            {s.storagePath
+                              ? `Private artifact (${s.storagePath})`
+                              : 'Screenshot unavailable in private storage'}
+                          </div>
+                        )}
+                      </CardContent>
+                    </Card>
+                  );
+                })}
               </div>
             )}
           </div>

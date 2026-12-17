@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
 import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import { getCampaign, getCampaignEvidence, getCampaignEvidenceGraph } from '@/services/db';
+import { attachSignedEvidenceUrls } from '@/lib/storage/evidence';
 
 export async function GET(
   req: NextRequest,
@@ -20,12 +21,26 @@ export async function GET(
       );
     }
 
-    await requireProjectPermission(req, campaign.projectId, PERMISSIONS.CAMPAIGNS_READ);
+    const access = await requireProjectPermission(req, campaign.projectId, PERMISSIONS.CAMPAIGNS_READ);
+    const projectOwnership = {
+      id: access?.project?.id || campaign.projectId,
+      organizationId:
+        access?.project?.organization_id ??
+        access?.project?.organizationId ??
+        (campaign as any).organizationId ??
+        null,
+    };
 
-    const [evidence, graph] = await Promise.all([
+    const [rawEvidence, graph] = await Promise.all([
       getCampaignEvidence(authContext.clerkToken, id),
       getCampaignEvidenceGraph(authContext.clerkToken, id),
     ]);
+
+    const evidence = await attachSignedEvidenceUrls(
+      authContext.clerkToken,
+      rawEvidence,
+      projectOwnership
+    );
 
     return NextResponse.json({ success: true, evidence, graph });
   } catch (err) {

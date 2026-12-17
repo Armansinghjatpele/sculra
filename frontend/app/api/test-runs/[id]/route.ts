@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
 import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import { getTestRun, getTestEvidence, getTestRunIssues, getTestRunHistorySignals } from '@/services/db';
+import { attachSignedEvidenceUrls } from '@/lib/storage/evidence';
 
 export async function GET(
   req: NextRequest,
@@ -29,13 +30,27 @@ export async function GET(
       );
     }
 
-    await requireProjectPermission(req, testRun.projectId, PERMISSIONS.TESTS_READ);
+    const access = await requireProjectPermission(req, testRun.projectId, PERMISSIONS.TESTS_READ);
+    const projectOwnership = {
+      id: access?.project?.id || testRun.projectId,
+      organizationId:
+        access?.project?.organization_id ??
+        access?.project?.organizationId ??
+        (testRun as any).organizationId ??
+        null,
+    };
 
-    const [evidence, issues, signals] = await Promise.all([
+    const [rawEvidence, issues, signals] = await Promise.all([
       getTestEvidence(authContext.clerkToken, testRunId),
       getTestRunIssues(authContext.clerkToken, testRunId),
       getTestRunHistorySignals(authContext.clerkToken, testRunId),
     ]);
+
+    const evidence = await attachSignedEvidenceUrls(
+      authContext.clerkToken,
+      rawEvidence,
+      projectOwnership
+    );
 
     return NextResponse.json({
       success: true,

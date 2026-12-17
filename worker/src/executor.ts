@@ -129,30 +129,61 @@ export class JobExecutor {
     const completedAt = new Date().toISOString();
 
     try {
-      // 5a. Save Screenshots
-      for (let i = 0; i < result.screenshots.length; i++) {
-        const item = result.screenshots[i];
-        const upload = await this.storage.uploadScreenshot(
-          testRunId,
-          `screenshot_${i + 1}.png`,
-          item.buffer,
-          item.mimeType
-        );
-
-        await this.supabase.from('test_evidence').insert({
-          test_run_id: testRunId,
-          project_id: project.id,
-          type: 'screenshot',
-          title: item.title || `Viewport Capture ${i + 1}`,
-          url: result.finalUrl || targetUrl,
-          storage_path: upload.storagePath,
-          message: upload.publicUrl,
-          metadata: {
-            width: 1280,
-            height: 720,
-            publicUrl: upload.publicUrl,
-          },
+      // 5a. Save Screenshots into private `test-evidence` bucket with tenant/project scoping
+      const maxScreenshots = Math.max(
+        1,
+        Math.floor(Number(process.env.SCULRA_MAX_SCREENSHOTS_PER_RUN || 100))
+      );
+      const boundedScreenshots = result.screenshots.slice(0, maxScreenshots);
+      if (result.screenshots.length > maxScreenshots) {
+        logger.warn('screenshot_evidence_capped', {
+          captured: result.screenshots.length,
+          maxAllowed: maxScreenshots,
         });
+      }
+
+      for (let i = 0; i < boundedScreenshots.length; i++) {
+        const item = boundedScreenshots[i];
+        try {
+          const upload = await this.storage.uploadScreenshot(
+            testRunId,
+            `screenshot_${i + 1}.png`,
+            item.buffer,
+            item.mimeType,
+            {
+              organizationId: project.organization_id ?? null,
+              projectId: project.id,
+            }
+          );
+
+          const persistedMessage =
+            upload.uploaded === false
+              ? upload.publicUrl || 'Screenshot capture recorded; binary upload unavailable.'
+              : 'Stored in private test-evidence storage';
+
+          await this.supabase.from('test_evidence').insert({
+            test_run_id: testRunId,
+            project_id: project.id,
+            type: 'screenshot',
+            title: item.title || `Viewport Capture ${i + 1}`,
+            url: result.finalUrl || targetUrl,
+            storage_path: upload.storagePath,
+            message: persistedMessage,
+            metadata: {
+              width: 1280,
+              height: 720,
+              bucket: upload.bucket || 'test-evidence',
+              mimeType: item.mimeType || 'image/png',
+              sizeBytes: item.buffer.byteLength,
+              uploaded: upload.uploaded !== false,
+            },
+          });
+        } catch (uploadErr: any) {
+          logger.warn('screenshot_evidence_upload_rejected', {
+            index: i + 1,
+            error: uploadErr?.message || 'Evidence validation failed',
+          });
+        }
       }
 
       // 5b. Save Console Errors

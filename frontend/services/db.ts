@@ -942,6 +942,37 @@ export async function getTestEvidence(clerkToken: string, testRunId: string): Pr
   }));
 }
 
+export async function getTestEvidenceById(
+  clerkToken: string,
+  evidenceId: string,
+  testRunId: string
+): Promise<TestEvidence | null> {
+  const supabase = getSupabaseUserClient(clerkToken);
+  const { data: e, error } = await supabase
+    .from('test_evidence')
+    .select('*')
+    .eq('id', evidenceId)
+    .eq('test_run_id', testRunId)
+    .maybeSingle();
+
+  if (error || !e) {
+    return null;
+  }
+
+  return {
+    id: e.id,
+    testRunId: e.test_run_id,
+    projectId: e.project_id,
+    type: e.type,
+    title: e.title,
+    url: e.url,
+    message: e.message,
+    metadata: e.metadata,
+    storagePath: e.storage_path,
+    createdAt: e.created_at ? new Date(e.created_at).toLocaleTimeString() : 'Synced',
+  };
+}
+
 export async function createTestRun(
   clerkToken: string,
   runData: {
