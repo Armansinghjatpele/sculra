@@ -6,6 +6,7 @@
 // Features prompt injection defense, credential redaction, and deterministic fallback.
 
 import OpenAI from 'openai';
+import { AIQABudgetTracker } from '../ai-qa/budget';
 import {
   AIHistoricalSummary,
   HistoricalSummary,
@@ -31,6 +32,8 @@ export interface AIInterpreterInput {
   model?: string;
   timeoutMs?: number;
   apiKey?: string;
+  budgetTracker?: AIQABudgetTracker;
+  maxCompletionTokens?: number;
 }
 
 export class HistoricalAIInterpreter {
@@ -170,8 +173,14 @@ export class HistoricalAIInterpreter {
   public static async interpret(input: AIInterpreterInput): Promise<AIHistoricalSummary> {
     const apiKey = input.apiKey || process.env.OPENAI_API_KEY;
     const client = input.client || (apiKey ? new OpenAI({ apiKey, timeout: input.timeoutMs || 15000 }) : null);
+    const budgetTracker =
+      input.budgetTracker ||
+      new AIQABudgetTracker({
+        maxCalls: 10,
+        maxCompletionTokensPerCall: input.maxCompletionTokens ?? 1500,
+      });
 
-    if (!client) {
+    if (!client || !budgetTracker.canMakeCall().allowed) {
       return this.generateDeterministicSummary(input);
     }
 
@@ -239,6 +248,7 @@ Rules:
   "confidence": "high" | "medium" | "low"
 }`;
 
+      budgetTracker.recordCall();
       const response = await client.chat.completions.create({
         model,
         messages: [
@@ -246,8 +256,18 @@ Rules:
           { role: 'user', content: `Analyze the following cross-run QA changes:\n${JSON.stringify(promptData, null, 2)}` },
         ],
         response_format: { type: 'json_object' },
+        max_completion_tokens: budgetTracker.getCompletionTokenLimit(),
         temperature: 0.1,
       });
+
+      if (response.usage) {
+        budgetTracker.recordTokenUsage({
+          model,
+          promptTokens: response.usage.prompt_tokens,
+          completionTokens: response.usage.completion_tokens,
+          totalTokens: response.usage.total_tokens,
+        });
+      }
 
       const rawContent = response.choices[0]?.message?.content;
       if (!rawContent) {

@@ -11,6 +11,7 @@ export type AIProviderErrorCode =
   | 'AI_PROVIDER_INVALID_RESPONSE'
   | 'AI_PROVIDER_SCHEMA_ERROR'
   | 'AI_PROVIDER_CANCELLED'
+  | 'AI_BUDGET_EXHAUSTED'
   | 'AI_PROVIDER_UNKNOWN_ERROR';
 
 export class AIProviderError extends Error {

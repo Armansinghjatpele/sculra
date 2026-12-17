@@ -1,7 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthContext, requirePermission, PERMISSIONS } from '@/lib/authz';
-import { getCampaign, getProject } from '@/services/db';
+import { toAuthErrorResponse } from '@/lib/authz/route-error';
+import { getCampaign, getProject, getProjectCampaigns } from '@/services/db';
 import { getSupabaseUserClient } from '@/lib/supabase';
+import { checkUserRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
+import {
+  EXECUTION_RATE_LIMITS,
+  EXECUTION_CONCURRENCY_LIMITS,
+  countActiveCampaignsForUser,
+  concurrencyQuotaExceededResponse,
+} from '@/lib/execution/budgets';
 
 export async function POST(
   req: NextRequest,
@@ -29,10 +37,39 @@ export async function POST(
       );
     }
 
-    if (campaign.status === 'RUNNING') {
+    if (campaign.status === 'RUNNING' || (campaign.status as string) === 'QUEUED') {
       return NextResponse.json(
-        { success: false, error: 'Campaign is already running.' },
+        { success: false, error: 'Campaign is already queued or running.' },
         { status: 400 }
+      );
+    }
+
+    const rateLimit = await checkUserRateLimit(
+      authContext.userId,
+      'campaigns_start',
+      EXECUTION_RATE_LIMITS.campaignsStart
+    );
+    if (!rateLimit.allowed) {
+      return rateLimitExceededResponse(rateLimit, 'campaign execution start');
+    }
+
+    const projectCampaigns =
+      typeof getProjectCampaigns === 'function'
+        ? await getProjectCampaigns(authContext.clerkToken, campaign.projectId)
+        : [];
+    const activeProjectCampaigns = (projectCampaigns || []).filter(
+      (c: any) => c.id !== id && (c.status === 'QUEUED' || c.status === 'PLANNING' || c.status === 'RUNNING')
+    ).length;
+    const totalUserActiveCampaigns = await countActiveCampaignsForUser(
+      authContext.userId,
+      activeProjectCampaigns
+    );
+    if (totalUserActiveCampaigns >= EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser) {
+      return concurrencyQuotaExceededResponse(
+        'CONCURRENT_CAMPAIGN_LIMIT_EXCEEDED',
+        `Concurrent campaign limit reached (${totalUserActiveCampaigns}/${EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser} active campaigns).`,
+        EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser,
+        totalUserActiveCampaigns
       );
     }
 
@@ -59,10 +96,10 @@ export async function POST(
       message: 'Campaign execution queued successfully.',
     });
   } catch (err: any) {
-    const status = err.statusCode || 500;
-    return NextResponse.json(
-      { success: false, error: err.message || 'Failed starting campaign execution.', code: err.code },
-      { status }
+    return toAuthErrorResponse(
+      err,
+      'Failed starting campaign execution.',
+      'API Campaigns/[id]/start POST Error'
     );
   }
 }

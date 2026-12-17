@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthContext, requirePermission, requireProjectPermission, PERMISSIONS } from '@/lib/authz';
 import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import { validateServerUrlWithDns } from '@/lib/security/url-ssrf';
+import { checkUserRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
+import { EXECUTION_RATE_LIMITS } from '@/lib/execution/budgets';
 
 export async function POST(req: NextRequest) {
   try {
@@ -12,8 +14,10 @@ export async function POST(req: NextRequest) {
     let targetType = (type || 'website').toLowerCase();
     let targetBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : undefined;
 
+    let actorUserId: string;
     if (projectId) {
-      const { project } = await requireProjectPermission(req, projectId, PERMISSIONS.SOURCES_VALIDATE);
+      const { authContext, project } = await requireProjectPermission(req, projectId, PERMISSIONS.SOURCES_VALIDATE);
+      actorUserId = authContext.userId;
       targetUrl = project.url || project.repoUrl || '';
       targetType = (project.type || 'website').toLowerCase();
       if (project.branch) {
@@ -22,6 +26,16 @@ export async function POST(req: NextRequest) {
     } else {
       const authContext = await getAuthContext(req);
       requirePermission(authContext, PERMISSIONS.SOURCES_VALIDATE);
+      actorUserId = authContext.userId;
+    }
+
+    const rateLimit = await checkUserRateLimit(
+      actorUserId,
+      'check_connection',
+      EXECUTION_RATE_LIMITS.checkConnection
+    );
+    if (!rateLimit.allowed) {
+      return rateLimitExceededResponse(rateLimit, 'connection validation');
     }
 
     // 1. Unsupported source types (zip, desktop)

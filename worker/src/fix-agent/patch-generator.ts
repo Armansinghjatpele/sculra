@@ -8,6 +8,7 @@ import { RemediationAnalysis, FixPlan } from '../remediation/types';
 import { RetrievedFileContext } from './code-context';
 import { wrapQuarantinedContext } from './redaction';
 import { PatchGenerationError } from './errors';
+import { AIQABudgetTracker } from '../ai-qa/budget';
 
 export const PATCH_GENERATION_JSON_SCHEMA = {
   name: 'structured_remediation_patch',
@@ -98,17 +99,26 @@ export interface PatchGeneratorOptions {
   model?: string;
   client?: OpenAI;
   timeoutMs?: number;
+  budgetTracker?: AIQABudgetTracker;
+  maxCompletionTokens?: number;
 }
 
 export class FixPatchGenerator {
   private client: OpenAI | null = null;
   private model: string;
   private timeoutMs: number;
+  private budgetTracker: AIQABudgetTracker;
 
   constructor(options: PatchGeneratorOptions = {}) {
     const apiKey = options.apiKey || process.env.OPENAI_API_KEY;
     this.model = options.model || process.env.SCULRA_AI_MODEL || 'gpt-4o-mini';
     this.timeoutMs = options.timeoutMs || 45000;
+    this.budgetTracker =
+      options.budgetTracker ||
+      new AIQABudgetTracker({
+        maxCalls: 25,
+        maxCompletionTokensPerCall: options.maxCompletionTokens ?? 2500,
+      });
 
     if (options.client) {
       this.client = options.client;
@@ -146,7 +156,7 @@ export class FixPatchGenerator {
     analysis: RemediationAnalysis,
     codeFiles: RetrievedFileContext[]
   ): Promise<StructuredPatch | null> {
-    if (!this.client) return null;
+    if (!this.client || !this.budgetTracker.canMakeCall().allowed) return null;
 
     const systemPrompt = [
       'You are Sculra Autonomous Safe Fix Agent.',
@@ -189,6 +199,7 @@ export class FixPatchGenerator {
       'Based strictly on the diagnosis and retrieved code, produce a structured patch that resolves the issue safely.',
     ].join('\n\n');
 
+    this.budgetTracker.recordCall();
     const response = await this.client.chat.completions.create({
       model: this.model,
       messages: [
@@ -199,8 +210,18 @@ export class FixPatchGenerator {
         type: 'json_schema',
         json_schema: PATCH_GENERATION_JSON_SCHEMA,
       },
+      max_completion_tokens: this.budgetTracker.getCompletionTokenLimit(),
       temperature: 0.1,
     });
+
+    if (response.usage) {
+      this.budgetTracker.recordTokenUsage({
+        model: this.model,
+        promptTokens: response.usage.prompt_tokens,
+        completionTokens: response.usage.completion_tokens,
+        totalTokens: response.usage.total_tokens,
+      });
+    }
 
     const content = response.choices?.[0]?.message?.content;
     if (!content) return null;

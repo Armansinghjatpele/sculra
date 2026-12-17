@@ -199,8 +199,9 @@ export class AIQAOrchestrator {
         rawPlan = await this.provider.generatePlan(context, cancellationToken);
       } catch (providerErr: any) {
         this.logger?.error('ai_qa_provider_error', providerErr.message);
-        finalStopReason = 'PROVIDER_FAILURE';
-        state.terminationReason = 'PROVIDER_FAILURE';
+        const exhausted = providerErr?.code === 'AI_BUDGET_EXHAUSTED';
+        finalStopReason = exhausted ? 'BUDGET_EXHAUSTED' : 'PROVIDER_FAILURE';
+        state.terminationReason = finalStopReason;
         break;
       }
 

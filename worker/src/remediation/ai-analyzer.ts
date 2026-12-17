@@ -18,12 +18,15 @@ import { AI_REMEDIATION_JSON_SCHEMA } from './ai-schema';
 import { AIOutputValidator, ValidatedAIOutput } from './ai-validator';
 import { wrapQuarantinedContext } from './redaction';
 import { REMEDIATION_POLICY } from './policy';
+import { AIQABudgetTracker } from '../ai-qa/budget';
 
 export interface AIRootCauseAnalyzerOptions {
   apiKey?: string;
   model?: string;
   timeoutMs?: number;
   client?: OpenAI;
+  budgetTracker?: AIQABudgetTracker;
+  maxCompletionTokens?: number;
 }
 
 export interface AIRemediationResult {
@@ -45,11 +48,18 @@ export class AIRootCauseAnalyzer {
   private client: OpenAI | null = null;
   private model: string;
   private timeoutMs: number;
+  private budgetTracker: AIQABudgetTracker;
 
   constructor(options: AIRootCauseAnalyzerOptions = {}) {
     const apiKey = options.apiKey || process.env.OPENAI_API_KEY;
     this.model = options.model || process.env.SCULRA_AI_MODEL || 'gpt-4o-mini';
     this.timeoutMs = options.timeoutMs || 30000;
+    this.budgetTracker =
+      options.budgetTracker ||
+      new AIQABudgetTracker({
+        maxCalls: 25,
+        maxCompletionTokensPerCall: options.maxCompletionTokens ?? 2000,
+      });
 
     if (options.client) {
       this.client = options.client;
@@ -74,8 +84,8 @@ export class AIRootCauseAnalyzer {
     candidates: RootCauseHypothesis[],
     existingTargets: string[]
   ): Promise<AIRemediationResult | null> {
-    if (!this.client) {
-      return null; // Fallback to deterministic diagnosis
+    if (!this.client || !this.budgetTracker.canMakeCall().allowed) {
+      return null; // Fallback cleanly to deterministic diagnosis when unconfigured or budget exhausted
     }
 
     const startTime = Date.now();
@@ -90,6 +100,7 @@ export class AIRootCauseAnalyzer {
     );
 
     try {
+      this.budgetTracker.recordCall();
       const response = await this.client.chat.completions.create({
         model: this.model,
         messages: [
@@ -100,8 +111,18 @@ export class AIRootCauseAnalyzer {
           type: 'json_schema',
           json_schema: AI_REMEDIATION_JSON_SCHEMA,
         },
+        max_completion_tokens: this.budgetTracker.getCompletionTokenLimit(),
         temperature: 0.1,
       });
+
+      if (response.usage) {
+        this.budgetTracker.recordTokenUsage({
+          model: this.model,
+          promptTokens: response.usage.prompt_tokens,
+          completionTokens: response.usage.completion_tokens,
+          totalTokens: response.usage.total_tokens,
+        });
+      }
 
       const latencyMs = Date.now() - startTime;
       const content = response.choices?.[0]?.message?.content;

@@ -116,6 +116,11 @@ export interface AIQABudget {
   maxAiTimeMs: number;
   elapsedTimeMs: number;
   maxActionsPerJourney: number;
+  maxTotalTokens: number;
+  tokensUsed: number;
+  maxSpendUsd: number;
+  spendUsd: number;
+  maxCompletionTokensPerCall: number;
 }
 
 /**
@@ -286,6 +291,9 @@ export interface AIQAConfig {
   maxActionsPerJourney?: number;
   maxTotalActions?: number;
   maxAiTimeMs?: number;
+  maxTotalTokens?: number;
+  maxSpendUsd?: number;
+  maxCompletionTokensPerCall?: number;
 }
 
 export const DEFAULT_AI_QA_CONFIG: Required<AIQAConfig> = {
@@ -297,4 +305,7 @@ export const DEFAULT_AI_QA_CONFIG: Required<AIQAConfig> = {
   maxActionsPerJourney: 10,
   maxTotalActions: 30,
   maxAiTimeMs: 60000,
+  maxTotalTokens: 50000,
+  maxSpendUsd: 0.5,
+  maxCompletionTokensPerCall: 2500,
 };

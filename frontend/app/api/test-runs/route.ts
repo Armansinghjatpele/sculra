@@ -3,6 +3,13 @@ import { requireProjectPermission, PERMISSIONS } from '@/lib/authz';
 import { toAuthErrorResponse } from '@/lib/authz/route-error';
 import { createTestRun, getTestRuns } from '@/services/db';
 import { validateServerUrlWithDns } from '@/lib/security/url-ssrf';
+import { checkUserRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
+import {
+  EXECUTION_RATE_LIMITS,
+  EXECUTION_CONCURRENCY_LIMITS,
+  countActiveTestRunsForUser,
+  concurrencyQuotaExceededResponse,
+} from '@/lib/execution/budgets';
 
 export async function POST(req: NextRequest) {
   try {
@@ -73,7 +80,33 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Create test_run record (Derived auth context: created_by and organization_id)
+    // 4. Enforce user-keyed distributed rate limit & cross-project/cross-org concurrency cap
+    const rateLimit = await checkUserRateLimit(
+      authContext.userId,
+      'test_runs_create',
+      EXECUTION_RATE_LIMITS.testRunsCreate
+    );
+    if (!rateLimit.allowed) {
+      return rateLimitExceededResponse(rateLimit, 'test run creation');
+    }
+
+    const visibleActiveRunsCount = existingRuns.filter(
+      (r) => r.status === 'queued' || r.status === 'running'
+    ).length;
+    const totalUserActiveRuns = await countActiveTestRunsForUser(
+      authContext.userId,
+      visibleActiveRunsCount
+    );
+    if (totalUserActiveRuns >= EXECUTION_CONCURRENCY_LIMITS.maxActiveTestRunsPerUser) {
+      return concurrencyQuotaExceededResponse(
+        'CONCURRENT_RUN_LIMIT_EXCEEDED',
+        `Concurrent execution limit reached (${totalUserActiveRuns}/${EXECUTION_CONCURRENCY_LIMITS.maxActiveTestRunsPerUser} active test runs). Wait for a run to finish or cancel one before starting another.`,
+        EXECUTION_CONCURRENCY_LIMITS.maxActiveTestRunsPerUser,
+        totalUserActiveRuns
+      );
+    }
+
+    // 5. Create test_run record (Derived auth context: created_by and organization_id)
     const testRun = await createTestRun(authContext.clerkToken, {
       projectId,
       clerkUserId: authContext.userId,

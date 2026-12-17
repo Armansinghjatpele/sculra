@@ -14,6 +14,8 @@ import {
 } from './types';
 import { AIProviderError } from './errors';
 import { AI_QA_PLAN_JSON_SCHEMA, validateAndNormalizeRawPlan } from './schema';
+import { AIQABudgetTracker } from './budget';
+import { AIQABudget } from './types';
 import { CancellationToken } from '../types';
 
 export interface OpenAIQAProviderConfig {
@@ -22,6 +24,8 @@ export interface OpenAIQAProviderConfig {
   timeoutMs?: number;
   maxRetries?: number;
   client?: OpenAI;
+  budgetTracker?: AIQABudgetTracker;
+  maxCompletionTokens?: number;
 }
 
 export class OpenAIQAProvider implements AIQAProvider {
@@ -30,12 +34,19 @@ export class OpenAIQAProvider implements AIQAProvider {
   private model: string;
   private timeoutMs: number;
   private maxRetries: number;
+  private budgetTracker: AIQABudgetTracker;
 
   constructor(config: OpenAIQAProviderConfig = {}) {
     const apiKey = config.apiKey || process.env.OPENAI_API_KEY;
     this.model = config.model || process.env.SCULRA_AI_MODEL || 'gpt-4o-mini';
     this.timeoutMs = config.timeoutMs || 30000;
     this.maxRetries = config.maxRetries ?? 2;
+    this.budgetTracker =
+      config.budgetTracker ||
+      new AIQABudgetTracker({
+        maxCalls: 25,
+        maxCompletionTokensPerCall: config.maxCompletionTokens,
+      });
 
     if (!config.client && !apiKey) {
       throw new AIProviderError(
@@ -57,6 +68,21 @@ export class OpenAIQAProvider implements AIQAProvider {
       model: this.model,
       isDeterministicMock: false,
     };
+  }
+
+  getBudgetState(): AIQABudget {
+    return this.budgetTracker.getBudgetState();
+  }
+
+  private assertBudgetBeforeCall(): void {
+    const check = this.budgetTracker.canMakeCall();
+    if (!check.allowed) {
+      throw new AIProviderError(
+        check.message || 'AI token/spend budget exhausted.',
+        'AI_BUDGET_EXHAUSTED',
+        'openai'
+      );
+    }
   }
 
   async generatePlan(
@@ -99,6 +125,9 @@ export class OpenAIQAProvider implements AIQAProvider {
       }
 
       try {
+        this.assertBudgetBeforeCall();
+        this.budgetTracker.recordCall();
+
         const response = await this.client.chat.completions.create(
           {
             model: this.model,
@@ -110,6 +139,7 @@ export class OpenAIQAProvider implements AIQAProvider {
               type: 'json_schema',
               json_schema: AI_QA_PLAN_JSON_SCHEMA,
             },
+            max_completion_tokens: this.budgetTracker.getCompletionTokenLimit(),
             temperature: 0.1,
           },
           {
@@ -118,6 +148,14 @@ export class OpenAIQAProvider implements AIQAProvider {
         );
 
         cancelListenerCleaned = true;
+        if (response.usage) {
+          this.budgetTracker.recordTokenUsage({
+            model: this.model,
+            promptTokens: response.usage.prompt_tokens,
+            completionTokens: response.usage.completion_tokens,
+            totalTokens: response.usage.total_tokens,
+          });
+        }
 
         const choice = response.choices?.[0];
         const content = choice?.message?.content;
@@ -302,6 +340,9 @@ Please analyze this deterministic assessment and produce a structured AIReleaseA
 
     const { AI_RELEASE_ANALYSIS_JSON_SCHEMA, validateAndNormalizeReleaseAnalysis } = await import('../release/schema');
 
+    this.assertBudgetBeforeCall();
+    this.budgetTracker.recordCall();
+
     const response = await this.client.chat.completions.create(
       {
         model: this.model,
@@ -317,12 +358,22 @@ Please analyze this deterministic assessment and produce a structured AIReleaseA
             schema: AI_RELEASE_ANALYSIS_JSON_SCHEMA,
           },
         },
+        max_completion_tokens: this.budgetTracker.getCompletionTokenLimit(),
         temperature: 0.1,
       },
       {
         signal: abortController.signal,
       }
     );
+
+    if (response.usage) {
+      this.budgetTracker.recordTokenUsage({
+        model: this.model,
+        promptTokens: response.usage.prompt_tokens,
+        completionTokens: response.usage.completion_tokens,
+        totalTokens: response.usage.total_tokens,
+      });
+    }
 
     const content = response.choices?.[0]?.message?.content;
     if (!content) {
@@ -390,6 +441,9 @@ Please prioritize the candidate targets, select the top target IDs from the cand
 
     const { AI_STRATEGY_DECISION_JSON_SCHEMA, validateAndNormalizeStrategyDecision } = await import('../strategy/schema');
 
+    this.assertBudgetBeforeCall();
+    this.budgetTracker.recordCall();
+
     const response = await this.client.chat.completions.create(
       {
         model: this.model,
@@ -401,12 +455,22 @@ Please prioritize the candidate targets, select the top target IDs from the cand
           type: 'json_schema',
           json_schema: AI_STRATEGY_DECISION_JSON_SCHEMA,
         },
+        max_completion_tokens: this.budgetTracker.getCompletionTokenLimit(),
         temperature: 0.1,
       },
       {
         signal: abortController.signal,
       }
     );
+
+    if (response.usage) {
+      this.budgetTracker.recordTokenUsage({
+        model: this.model,
+        promptTokens: response.usage.prompt_tokens,
+        completionTokens: response.usage.completion_tokens,
+        totalTokens: response.usage.total_tokens,
+      });
+    }
 
     const content = response.choices?.[0]?.message?.content;
     if (!content) {
@@ -466,6 +530,9 @@ Please evaluate this application, refine the application category if appropriate
       '../product/schema'
     );
 
+    this.assertBudgetBeforeCall();
+    this.budgetTracker.recordCall();
+
     const response = await this.client.chat.completions.create(
       {
         model: this.model,
@@ -477,12 +544,22 @@ Please evaluate this application, refine the application category if appropriate
           type: 'json_schema',
           json_schema: AI_PRODUCT_UNDERSTANDING_JSON_SCHEMA,
         },
+        max_completion_tokens: this.budgetTracker.getCompletionTokenLimit(),
         temperature: 0.1,
       },
       {
         signal: abortController.signal,
       }
     );
+
+    if (response.usage) {
+      this.budgetTracker.recordTokenUsage({
+        model: this.model,
+        promptTokens: response.usage.prompt_tokens,
+        completionTokens: response.usage.completion_tokens,
+        totalTokens: response.usage.total_tokens,
+      });
+    }
 
     const content = response.choices?.[0]?.message?.content;
     if (!content) {
