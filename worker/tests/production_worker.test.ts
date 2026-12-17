@@ -77,6 +77,7 @@ describe('Prompt 53: Production Worker Infrastructure & Containerization', () =>
         NODE_ENV: 'production',
         SUPABASE_URL: 'https://valid-supabase.supabase.co',
         SUPABASE_SERVICE_ROLE_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test-service-role-key-valid-length',
+        SCULRA_VAULT_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
         WORKER_CONCURRENCY: '2',
         WORKER_POLL_INTERVAL_MS: '1500',
         WORKER_HEALTH_PORT: '9090',
@@ -88,6 +89,8 @@ describe('Prompt 53: Production Worker Infrastructure & Containerization', () =>
       expect(config.healthPort).toBe(9090);
       expect(config.supabaseUrl).toBe('https://valid-supabase.supabase.co');
       expect(config.supabaseServiceRoleKey).toContain('test-service-role-key');
+      expect(config.vaultKeyConfigured).toBe(true);
+      expect(config.activeVaultKeyVersion).toBe('v1');
     });
 
     it('prioritizes SUPABASE_URL over NEXT_PUBLIC_SUPABASE_URL and rejects anon-role JWT even when NEXT_PUBLIC_SUPABASE_ANON_KEY is unset', () => {
@@ -96,6 +99,7 @@ describe('Prompt 53: Production Worker Infrastructure & Containerization', () =>
         SUPABASE_URL: 'https://server-primary.supabase.co',
         NEXT_PUBLIC_SUPABASE_URL: 'https://public-fallback.supabase.co',
         SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key-123456789012345',
+        SCULRA_VAULT_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
       });
       expect(cfg.supabaseUrl).toBe('https://server-primary.supabase.co');
 
@@ -110,8 +114,64 @@ describe('Prompt 53: Production Worker Infrastructure & Containerization', () =>
           NODE_ENV: 'production',
           SUPABASE_URL: 'https://server-primary.supabase.co',
           SUPABASE_SERVICE_ROLE_KEY: anonJwt,
+          SCULRA_VAULT_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
         })
       ).toThrow(StartupConfigurationError);
+    });
+
+    it('fails fast without leaking secrets when SCULRA_VAULT_ENCRYPTION_KEY is missing or malformed', () => {
+      expect(WORKER_ENV_SCHEMA.SCULRA_VAULT_ENCRYPTION_KEY.classification).toBe('REQUIRED');
+
+      expect(() =>
+        validateWorkerConfig({
+          NODE_ENV: 'production',
+          SUPABASE_URL: 'https://valid-supabase.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key-123456789012345',
+        })
+      ).toThrow(StartupConfigurationError);
+
+      expect(() =>
+        validateWorkerConfig({
+          NODE_ENV: 'test',
+          SCULRA_REQUIRE_VAULT_KEY: 'true',
+        })
+      ).toThrow(StartupConfigurationError);
+
+      const secretSentinel = 'bad-short';
+      try {
+        validateWorkerConfig({
+          NODE_ENV: 'production',
+          SUPABASE_URL: 'https://valid-supabase.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key-123456789012345',
+          SCULRA_VAULT_ENCRYPTION_KEY: secretSentinel,
+        });
+        expect.fail('Expected malformed short vault key to throw StartupConfigurationError');
+      } catch (err: any) {
+        expect(err).toBeInstanceOf(StartupConfigurationError);
+        expect(err.message).not.toContain(secretSentinel);
+      }
+
+      expect(() =>
+        validateWorkerConfig({
+          NODE_ENV: 'production',
+          SUPABASE_URL: 'https://valid-supabase.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key-123456789012345',
+          SCULRA_VAULT_KEYS: '{invalid-json',
+        })
+      ).toThrow(StartupConfigurationError);
+
+      const v2Config = validateWorkerConfig({
+        NODE_ENV: 'production',
+        SUPABASE_URL: 'https://valid-supabase.supabase.co',
+        SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key-123456789012345',
+        SCULRA_ACTIVE_KEY_VERSION: 'v2',
+        SCULRA_VAULT_KEYS: JSON.stringify({
+          v1: '1111111111111111111111111111111111111111111111111111111111111111',
+          v2: '2222222222222222222222222222222222222222222222222222222222222222',
+        }),
+      });
+      expect(v2Config.vaultKeyConfigured).toBe(true);
+      expect(v2Config.activeVaultKeyVersion).toBe('v2');
     });
 
     it('sanitizes configuration for safe logging without exposing secrets', () => {
@@ -127,6 +187,8 @@ describe('Prompt 53: Production Worker Infrastructure & Containerization', () =>
         recoveryIntervalMs: 60000,
         openAiApiKey: 'sk-proj-secret-openai-key',
         sentryDsn: 'https://sentry.test/123',
+        activeVaultKeyVersion: 'v1',
+        vaultKeyConfigured: true,
         nodeEnv: 'production',
         isProduction: true,
       };
@@ -138,6 +200,8 @@ describe('Prompt 53: Production Worker Infrastructure & Containerization', () =>
       expect(safeJson).not.toContain('sk-proj-secret-openai-key');
       expect(safe.hasServiceRoleKey).toBe(true);
       expect(safe.hasOpenAiKey).toBe(true);
+      expect(safe.hasVaultEncryptionKey).toBe(true);
+      expect(safe.activeVaultKeyVersion).toBe('v1');
       expect(safe.workerId).toBe('worker-test-1');
     });
 
@@ -369,6 +433,84 @@ describe('Prompt 53: Production Worker Infrastructure & Containerization', () =>
       } finally {
         await healthServer.stop();
       }
+    });
+
+    it('prevents job acquisition and transitions /ready to 503 when startup or runtime dependency check fails, recovering cleanly', async () => {
+      let dbHealthy = false;
+      const mockDaemon = {
+        start: vi.fn().mockResolvedValue(undefined),
+        drain: vi.fn().mockResolvedValue(undefined),
+        getActiveJobsCount: () => 0,
+      } as any;
+
+      const failingServer = new ProductionWorkerServer({
+        env: {
+          NODE_ENV: 'production',
+          SUPABASE_URL: 'https://valid-supabase.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key-123456789012345',
+          SCULRA_VAULT_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+          PORT: '8080',
+        },
+        healthPort: 0,
+        daemon: mockDaemon,
+        skipSignalHandlers: true,
+        readinessCheckIntervalMs: 0,
+        verifyBrowser: async () => undefined,
+        verifyDatabase: async () => {
+          if (!dbHealthy) throw new DatabaseConnectionError('DB offline');
+        },
+      });
+
+      await expect(failingServer.start()).rejects.toThrow(DatabaseConnectionError);
+      expect(mockDaemon.start).not.toHaveBeenCalled();
+
+      const failPort = failingServer.healthServer.getBoundPort();
+      const readyFailRes = await fetch(`http://127.0.0.1:${failPort}/ready`);
+      expect(readyFailRes.status).toBe(503);
+      await failingServer.stop(50);
+
+      // Healthy startup followed by runtime DB drop and recovery
+      dbHealthy = true;
+      const liveServer = new ProductionWorkerServer({
+        env: {
+          NODE_ENV: 'production',
+          SUPABASE_URL: 'https://valid-supabase.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: 'test-service-role-key-123456789012345',
+          SCULRA_VAULT_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+          PORT: '8080',
+        },
+        healthPort: 0,
+        daemon: mockDaemon,
+        skipSignalHandlers: true,
+        readinessCheckIntervalMs: 0,
+        verifyBrowser: async () => undefined,
+        verifyDatabase: async () => {
+          if (!dbHealthy) throw new DatabaseConnectionError('DB transient drop');
+        },
+      });
+
+      await liveServer.start();
+      const livePort = liveServer.healthServer.getBoundPort();
+      expect(mockDaemon.start).toHaveBeenCalledTimes(1);
+
+      const readyOk = await fetch(`http://127.0.0.1:${livePort}/ready`);
+      expect(readyOk.status).toBe(200);
+
+      dbHealthy = false;
+      const degraded = await liveServer.refreshReadiness();
+      expect(degraded).toBe(false);
+      const readyDegraded = await fetch(`http://127.0.0.1:${livePort}/ready`);
+      expect(readyDegraded.status).toBe(503);
+
+      dbHealthy = true;
+      const recovered = await liveServer.refreshReadiness();
+      expect(recovered).toBe(true);
+      const readyRecovered = await fetch(`http://127.0.0.1:${livePort}/ready`);
+      expect(readyRecovered.status).toBe(200);
+
+      await liveServer.stop(50);
+      expect(mockDaemon.drain).toHaveBeenCalledWith(50);
+      expect(liveServer.healthServer.getState()).toBe('STOPPED');
     });
   });
 

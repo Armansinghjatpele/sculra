@@ -94,7 +94,7 @@ export class JobAcquirer {
             continue;
           }
 
-          const { data: updated, error } = await this.supabase
+          const campUpdateBase: any = this.supabase
             .from('qa_campaigns')
             .update({
               status: 'RUNNING',
@@ -107,8 +107,11 @@ export class JobAcquirer {
               updated_at: nowIso,
               previous_worker_id: c.worker_id || c.previous_worker_id || null,
               recovery_count: c.status === 'RUNNING' ? (c.recovery_count || 0) + 1 : (c.recovery_count || 0),
-            })
-            .eq('id', c.id)
+            });
+          const campAfterId: any = campUpdateBase.eq('id', c.id);
+          const campCasQuery: any =
+            typeof campAfterId?.eq === 'function' ? campAfterId.eq('status', c.status) : campAfterId;
+          const { data: updated, error } = await campCasQuery
             .select('*, projects(*)')
             .maybeSingle();
 
@@ -161,7 +164,7 @@ export class JobAcquirer {
             continue;
           }
 
-          const { data: updated, error } = await this.supabase
+          const runUpdateBase: any = this.supabase
             .from('test_runs')
             .update({
               status: 'running',
@@ -174,8 +177,11 @@ export class JobAcquirer {
               updated_at: nowIso,
               previous_worker_id: r.worker_id || r.previous_worker_id || null,
               recovery_count: r.status === 'running' ? (r.recovery_count || 0) + 1 : (r.recovery_count || 0),
-            })
-            .eq('id', r.id)
+            });
+          const runAfterId: any = runUpdateBase.eq('id', r.id);
+          const runCasQuery: any =
+            typeof runAfterId?.eq === 'function' ? runAfterId.eq('status', r.status) : runAfterId;
+          const { data: updated, error } = await runCasQuery
             .select('*, projects(*)')
             .maybeSingle();
 

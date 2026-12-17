@@ -7,7 +7,11 @@
 const SENSITIVE_PATTERNS = [
   /bearer\s+[a-zA-Z0-9_\-\.]+/gi,
   /sk_test_[a-zA-Z0-9]+/gi,
+  /sk_live_[a-zA-Z0-9]+/gi,
   /pk_test_[a-zA-Z0-9]+/gi,
+  /pk_live_[a-zA-Z0-9]+/gi,
+  /sk-[a-zA-Z0-9_-]{12,}/gi,
+  /whsec_[a-zA-Z0-9_-]+/gi,
   /sb_secret_[a-zA-Z0-9_\-]+/gi,
   /service_role[a-zA-Z0-9_\-\.]*/gi,
   /eyJ[a-zA-Z0-9_\-\.]+\.[a-zA-Z0-9_\-\.]+/gi, // JWT
@@ -38,9 +42,21 @@ export function sanitizeObject(obj: any): any {
   for (const [key, value] of Object.entries(obj)) {
     const lowerKey = key.toLowerCase();
     if (
-      ['authorization', 'cookie', 'password', 'token', 'secret', 'key', 'apikey', 'service_role'].some((k) =>
-        lowerKey.includes(k)
-      )
+      lowerKey === 'iv' ||
+      [
+        'authorization',
+        'cookie',
+        'password',
+        'token',
+        'secret',
+        'key',
+        'apikey',
+        'service_role',
+        'encrypted_data',
+        'auth_tag',
+        'vault',
+        'svix-signature',
+      ].some((k) => lowerKey.includes(k))
     ) {
       result[key] = '[REDACTED]';
     } else {
@@ -51,6 +67,7 @@ export function sanitizeObject(obj: any): any {
 }
 
 export interface LoggerContext {
+  correlationId?: string;
   workerId?: string;
   jobId?: string;
   jobType?: string;
@@ -64,11 +81,15 @@ export class WorkerLogger {
   constructor(contextOrId: string | LoggerContext, projectId?: string) {
     if (typeof contextOrId === 'string') {
       this.context = {
+        correlationId: contextOrId,
         testRunId: contextOrId,
         projectId,
       };
     } else {
-      this.context = { ...contextOrId };
+      this.context = {
+        correlationId: contextOrId.correlationId || contextOrId.jobId || contextOrId.testRunId,
+        ...contextOrId,
+      };
       if (projectId) {
         this.context.projectId = projectId;
       }
@@ -77,6 +98,9 @@ export class WorkerLogger {
 
   private formatPrefix(): string {
     const parts: string[] = [];
+    if (this.context.correlationId) {
+      parts.push(`corr:${this.context.correlationId}`);
+    }
     if (this.context.workerId) {
       parts.push(`worker:${this.context.workerId}`);
     }

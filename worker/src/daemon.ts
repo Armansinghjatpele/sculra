@@ -9,6 +9,7 @@ import { SupabaseClient } from '@supabase/supabase-js';
 import { createConfiguredSupabaseClient } from './config';
 import { JobExecutor } from './executor';
 import { WorkerLogger } from './logger';
+import { captureWorkerException } from './observability/sentry';
 import { CancellationToken } from './types';
 import { WorkerIdentity } from './execution/identity';
 import { JobAcquirer } from './execution/job-acquirer';
@@ -81,6 +82,7 @@ export class WorkerDaemon {
     this.recoveryIntervalMs = config.recoveryIntervalMs || 60000; // Run recovery scan every 60s
 
     this.logger = new WorkerLogger({
+      correlationId: this.identity.workerId,
       workerId: this.identity.workerId,
     });
   }
@@ -184,8 +186,10 @@ export class WorkerDaemon {
       }
     }
 
-    this.isDraining = false;
-    this.logger.log('daemon_stopped');
+      this.isRunning = false;
+      this.runner.stopAllHeartbeats?.();
+      this.isDraining = false;
+      this.logger.log('daemon_stopped');
   }
 
   async stop(gracePeriodMs: number = 3000): Promise<void> {
@@ -199,6 +203,11 @@ export class WorkerDaemon {
         await this.pollOnce();
       } catch (err: any) {
         this.logger.error('poll_cycle_error', err.message);
+        captureWorkerException(err, {
+          workerId: this.identity.workerId,
+          correlationId: this.identity.workerId,
+          stage: 'daemon_poll',
+        });
       } finally {
         if (this.isRunning) {
           this.scheduleNextPoll(this.pollIntervalMs);
@@ -247,7 +256,9 @@ export class WorkerDaemon {
       const token: CancellationToken = { isCancelled: false };
       this.activeJobs.set(job.jobId, { job, token });
 
+      const correlationId = job.testRunId || job.jobId;
       this.logger.log('job_claimed_by_daemon', {
+        correlationId,
         jobId: job.jobId,
         jobType: job.jobType,
         attempt: job.attempt,
@@ -264,6 +275,7 @@ export class WorkerDaemon {
           });
 
           this.logger.log('job_execution_completed', {
+            correlationId,
             jobId: job.jobId,
             jobType: job.jobType,
             status: result.status,
@@ -272,8 +284,18 @@ export class WorkerDaemon {
           });
         } catch (execErr: any) {
           this.logger.error('job_execution_fatal_in_daemon', {
+            correlationId,
             jobId: job.jobId,
             error: execErr.message,
+          });
+          captureWorkerException(execErr, {
+            correlationId,
+            workerId: this.identity.workerId,
+            jobId: job.jobId,
+            jobType: job.jobType,
+            testRunId: job.testRunId || undefined,
+            projectId: job.projectId,
+            stage: 'daemon_execution',
           });
         } finally {
           this.activeJobs.delete(job.jobId);

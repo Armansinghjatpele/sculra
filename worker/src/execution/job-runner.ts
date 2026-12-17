@@ -29,6 +29,7 @@ import { JobExecutor } from '../executor';
 import { CampaignExecutor } from '../campaign/executor';
 import { IEvidenceStorage } from '../storage';
 import { WorkerLogger } from '../logger';
+import { captureWorkerException } from '../observability/sentry';
 import { CIGateEngine } from '../cicd/gate';
 import { CIFeedbackGenerator } from '../cicd/feedback';
 import { CDOrchestrator } from '../release/cd-orchestrator';
@@ -59,6 +60,10 @@ export class JobRunner {
     this.logger = new WorkerLogger('job-runner');
   }
 
+  public stopAllHeartbeats(): void {
+    this.heartbeatManager.stopAll();
+  }
+
   /**
    * Executes a single job lifecycle from acquisition to guarded finalization.
    */
@@ -70,12 +75,17 @@ export class JobRunner {
       job.config?.maxDurationSeconds ||
       DEFAULT_JOB_TIMEOUT_SECONDS;
 
+    const correlationId = job.testRunId || job.jobId;
+    const jobLogger = options.logger || this.logger;
+
     this.metricsTracker.recordJobAcquired();
-    this.logger.log('job_execution_starting', {
+    jobLogger.log('job_execution_starting', {
+      correlationId,
       jobId: job.jobId,
       jobType: job.jobType,
       attempt: job.attempt,
       workerId: job.workerId,
+      projectId: job.projectId,
     });
 
     let timeoutTimer: NodeJS.Timeout | null = null;
@@ -393,6 +403,15 @@ export class JobRunner {
         };
       } else {
         const classified = classifyExecutionError(err);
+        captureWorkerException(err, {
+          correlationId,
+          workerId: job.workerId || undefined,
+          jobId: job.jobId,
+          jobType: job.jobType,
+          testRunId: job.testRunId || undefined,
+          projectId: job.projectId,
+          stage: 'job_runner',
+        });
         result = {
           success: false,
           status: 'FAILED',

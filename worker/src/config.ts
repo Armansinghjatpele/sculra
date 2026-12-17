@@ -112,6 +112,32 @@ export const WORKER_ENV_SCHEMA: Record<string, VariableMetadata> = {
     description: 'Sentry DSN for operational error tracking and telemetry',
     isSecret: false,
   },
+  SCULRA_VAULT_ENCRYPTION_KEY: {
+    name: 'SCULRA_VAULT_ENCRYPTION_KEY',
+    classification: 'REQUIRED',
+    description: 'AES-256 vault master encryption key (v1) shared with frontend credential storage',
+    isSecret: true,
+  },
+  SCULRA_VAULT_KEYS: {
+    name: 'SCULRA_VAULT_KEYS',
+    classification: 'OPTIONAL',
+    description: 'Optional JSON map of versioned AES-256 vault encryption keys',
+    isSecret: true,
+  },
+  SCULRA_ACTIVE_KEY_VERSION: {
+    name: 'SCULRA_ACTIVE_KEY_VERSION',
+    classification: 'OPTIONAL',
+    description: 'Active vault key version identifier (default v1)',
+    isSecret: false,
+    defaultValue: 'v1',
+  },
+  SCULRA_REQUIRE_VAULT_KEY: {
+    name: 'SCULRA_REQUIRE_VAULT_KEY',
+    classification: 'OPTIONAL',
+    description: 'Enforce configured vault key even outside NODE_ENV=production',
+    isSecret: false,
+    defaultValue: 'false',
+  },
   NODE_ENV: {
     name: 'NODE_ENV',
     classification: 'OPTIONAL',
@@ -139,6 +165,8 @@ export interface WorkerConfig {
   recoveryIntervalMs: number;
   openAiApiKey?: string;
   sentryDsn?: string;
+  activeVaultKeyVersion: string;
+  vaultKeyConfigured: boolean;
   nodeEnv: 'production' | 'development' | 'test';
   isProduction: boolean;
 }
@@ -155,6 +183,8 @@ export interface SafeWorkerConfig {
   recoveryIntervalMs: number;
   hasOpenAiKey: boolean;
   hasSentryDsn: boolean;
+  activeVaultKeyVersion: string;
+  hasVaultEncryptionKey: boolean;
   nodeEnv: string;
   isProduction: boolean;
 }
@@ -246,6 +276,104 @@ export function resolveWorkerSupabaseCredentials(
     nodeEnv,
     isProduction,
     hasAnonSubstitution,
+  };
+}
+
+/**
+ * Validates worker vault encryption key configuration without ever exposing secret values.
+ */
+export function validateWorkerVaultConfig(
+  env: Record<string, string | undefined>,
+  isProduction: boolean
+): { activeVaultKeyVersion: string; vaultKeyConfigured: boolean } {
+  const rawVersion = env.SCULRA_ACTIVE_KEY_VERSION;
+  if (rawVersion !== undefined && !rawVersion.trim()) {
+    throw new StartupConfigurationError(
+      'SCULRA_ACTIVE_KEY_VERSION cannot be empty when configured.'
+    );
+  }
+
+  const activeVaultKeyVersion = (rawVersion || 'v1').trim().toLowerCase();
+  if (!/^[a-z0-9_-]{1,32}$/.test(activeVaultKeyVersion)) {
+    throw new StartupConfigurationError(
+      'SCULRA_ACTIVE_KEY_VERSION contains unsupported characters.'
+    );
+  }
+
+  const assertKeyFormat = (candidate: string, sourceVarName: string) => {
+    const trimmed = candidate.trim();
+    if (!trimmed) {
+      throw new StartupConfigurationError(
+        `Vault encryption key in "${sourceVarName}" is empty.`
+      );
+    }
+    if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
+      throw new StartupConfigurationError(
+        `Vault encryption key in "${sourceVarName}" is malformed (contains whitespace or control characters).`
+      );
+    }
+    const isHex64 = /^[0-9a-fA-F]{64}$/.test(trimmed);
+    if (!isHex64 && trimmed.length < 16) {
+      throw new StartupConfigurationError(
+        `Vault encryption key in "${sourceVarName}" is malformed (requires 64-character hex or at least 16 characters).`
+      );
+    }
+  };
+
+  let resolvedActiveKey = false;
+  const versionedEnvName = `SCULRA_VAULT_KEY_${activeVaultKeyVersion.toUpperCase()}`;
+  const rawVersioned = env[versionedEnvName];
+  if (rawVersioned !== undefined) {
+    assertKeyFormat(rawVersioned, versionedEnvName);
+    resolvedActiveKey = true;
+  }
+
+  if (env.SCULRA_VAULT_KEYS !== undefined) {
+    const rawMapStr = env.SCULRA_VAULT_KEYS.trim();
+    if (!rawMapStr) {
+      throw new StartupConfigurationError('SCULRA_VAULT_KEYS cannot be empty when set.');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawMapStr);
+    } catch {
+      throw new StartupConfigurationError('SCULRA_VAULT_KEYS must be valid JSON.');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new StartupConfigurationError(
+        'SCULRA_VAULT_KEYS must be a JSON object mapping key versions to encryption keys.'
+      );
+    }
+    for (const [ver, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof val !== 'string') {
+        throw new StartupConfigurationError(
+          `SCULRA_VAULT_KEYS entry for version "${ver}" must be a non-empty string.`
+        );
+      }
+      assertKeyFormat(val, `SCULRA_VAULT_KEYS[${ver}]`);
+      if (ver.trim().toLowerCase() === activeVaultKeyVersion) {
+        resolvedActiveKey = true;
+      }
+    }
+  }
+
+  if (env.SCULRA_VAULT_ENCRYPTION_KEY !== undefined) {
+    assertKeyFormat(env.SCULRA_VAULT_ENCRYPTION_KEY, 'SCULRA_VAULT_ENCRYPTION_KEY');
+    if (activeVaultKeyVersion === 'v1') {
+      resolvedActiveKey = true;
+    }
+  }
+
+  const strictRequired = isProduction || env.SCULRA_REQUIRE_VAULT_KEY === 'true';
+  if (strictRequired && !resolvedActiveKey) {
+    throw new StartupConfigurationError(
+      `Required vault encryption key is missing for active key version "${activeVaultKeyVersion}". Configure SCULRA_VAULT_ENCRYPTION_KEY, ${versionedEnvName}, or SCULRA_VAULT_KEYS.`
+    );
+  }
+
+  return {
+    activeVaultKeyVersion,
+    vaultKeyConfigured: resolvedActiveKey,
   };
 }
 
@@ -422,7 +550,26 @@ export function validateWorkerConfig(
     recoveryIntervalMs = parsed;
   }
 
-  // 9. Worker ID
+  // 9. Vault Encryption Key Validation
+  const vaultConfig = validateWorkerVaultConfig(env, isProduction);
+
+  // 10. Optional Sentry DSN validation (must be HTTP/HTTPS URL if provided)
+  let sentryDsn: string | undefined;
+  if (env.SENTRY_DSN !== undefined && env.SENTRY_DSN.trim() !== '') {
+    try {
+      const parsedSentry = new URL(env.SENTRY_DSN.trim());
+      if (parsedSentry.protocol !== 'http:' && parsedSentry.protocol !== 'https:') {
+        throw new Error('Invalid protocol');
+      }
+      sentryDsn = env.SENTRY_DSN.trim();
+    } catch {
+      throw new StartupConfigurationError(
+        'SENTRY_DSN must be a valid http or https DSN URL when configured.'
+      );
+    }
+  }
+
+  // 11. Worker ID
   const workerId =
     env.WORKER_ID ||
     `worker_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
@@ -438,7 +585,9 @@ export function validateWorkerConfig(
     leaseSeconds,
     recoveryIntervalMs,
     openAiApiKey: env.OPENAI_API_KEY || undefined,
-    sentryDsn: env.SENTRY_DSN || undefined,
+    sentryDsn,
+    activeVaultKeyVersion: vaultConfig.activeVaultKeyVersion,
+    vaultKeyConfigured: vaultConfig.vaultKeyConfigured,
     nodeEnv,
     isProduction,
   };
@@ -460,6 +609,8 @@ export function getSafeWorkerConfig(config: WorkerConfig): SafeWorkerConfig {
     recoveryIntervalMs: config.recoveryIntervalMs,
     hasOpenAiKey: !!config.openAiApiKey,
     hasSentryDsn: !!config.sentryDsn,
+    activeVaultKeyVersion: config.activeVaultKeyVersion,
+    hasVaultEncryptionKey: config.vaultKeyConfigured,
     nodeEnv: config.nodeEnv,
     isProduction: config.isProduction,
   };
