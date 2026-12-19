@@ -8,7 +8,10 @@ import {
   checkUserRateLimit,
   setRateLimiterBackendForTests,
 } from '@/lib/rate-limit';
-import { normalizeCampaignBudget } from '@/lib/execution/budgets';
+import {
+  normalizeCampaignBudget,
+  resetMemoryConcurrencySlotsForTests,
+} from '@/lib/execution/budgets';
 
 const mockRpc = vi.fn();
 const mockSupabaseFrom = vi.fn();
@@ -56,12 +59,16 @@ describe('Prompt 92 Phase D — Distributed Rate Limits, Concurrency & Campaign 
     delete process.env.UPSTASH_REDIS_REST_TOKEN;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     delete process.env.SCULRA_ALLOW_MEMORY_RATE_LIMIT;
+    delete process.env.SCULRA_MAX_ACTIVE_RUNS_PER_USER;
+    delete process.env.VERCEL_ENV;
     setRateLimiterBackendForTests(null);
+    resetMemoryConcurrencySlotsForTests();
   });
 
   afterEach(() => {
     process.env = { ...originalEnv };
     setRateLimiterBackendForTests(null);
+    resetMemoryConcurrencySlotsForTests();
   });
 
   it('uses Upstash Redis REST pipeline atomically and enforces remaining/reset headers', async () => {
@@ -103,7 +110,9 @@ describe('Prompt 92 Phase D — Distributed Rate Limits, Concurrency & Campaign 
       p_window_seconds: 60,
     });
 
+    // Even if SCULRA_ALLOW_MEMORY_RATE_LIMIT=true is set, production must fail closed
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    process.env.SCULRA_ALLOW_MEMORY_RATE_LIMIT = 'true';
     (process.env as Record<string, string>).NODE_ENV = 'production';
     await expect(
       checkUserRateLimit('user_prod', 'test_runs_create', { limit: 10, windowSeconds: 60 })
@@ -111,6 +120,34 @@ describe('Prompt 92 Phase D — Distributed Rate Limits, Concurrency & Campaign 
       statusCode: 503,
       code: 'DURABLE_RATE_LIMITER_UNAVAILABLE',
     });
+
+    // If Upstash fails in production while durable Postgres RPC is configured, fails over to Postgres (not memory)
+    process.env.UPSTASH_REDIS_REST_URL = 'https://redis.upstash.test';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'tok';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-key';
+    mockRpc.mockResolvedValueOnce({
+      data: [{ allowed: true, current_count: 1, remaining: 9, reset_at: new Date(Date.now() + 30_000).toISOString() }],
+      error: null,
+    });
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('Redis connection refused');
+    }) as any;
+    try {
+      const failoverRes = await checkUserRateLimit('user_prod', 'test_runs_create', {
+        limit: 10,
+        windowSeconds: 60,
+      });
+      expect(failoverRes.allowed).toBe(true);
+      expect(failoverRes.backend).toBe('postgres-rpc');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // Keys never embed raw email addresses
+    const hashedEmailKey = buildUserRateLimitKey('alice@company.com', 'test_runs_create');
+    expect(hashedEmailKey).not.toContain('alice');
+    expect(hashedEmailKey).toMatch(/^sculra:rl:u:[0-9a-f]{24}:test_runs_create$/);
   });
 
   it('blocks multi-org / multi-project bursts via shared user-keyed buckets and concurrent requests', async () => {
@@ -124,6 +161,7 @@ describe('Prompt 92 Phase D — Distributed Rate Limits, Concurrency & Campaign 
       'sculra:rl:user:user_burst:test_runs_create'
     );
 
+    process.env.SCULRA_MAX_ACTIVE_RUNS_PER_USER = '20';
     setRateLimiterBackendForTests(new MemoryRateLimiter());
     let currentOrg = 'org_1';
 
@@ -233,6 +271,7 @@ describe('Prompt 92 Phase D — Distributed Rate Limits, Concurrency & Campaign 
     const db = await import('@/services/db');
     const { POST: createCampaignRoute } = await import('@/app/api/campaigns/route');
 
+    process.env.SCULRA_MAX_ACTIVE_RUNS_PER_USER = '20';
     setRateLimiterBackendForTests(new MemoryRateLimiter());
     vi.mocked(authz.requireProjectPermission).mockResolvedValue({
       authContext: {
@@ -266,5 +305,81 @@ describe('Prompt 92 Phase D — Distributed Rate Limits, Concurrency & Campaign 
     const body = await res.json();
     expect(body.code).toBe('CONCURRENT_CAMPAIGN_LIMIT_EXCEEDED');
     expect(db.createCampaign).not.toHaveBeenCalled();
+  });
+
+  it('prevents concurrent TOCTOU bursts via atomic reservation slots and releases slots on create failure', async () => {
+    const authz = await import('@/lib/authz');
+    const db = await import('@/services/db');
+    const { POST: createTestRunRoute } = await import('@/app/api/test-runs/route');
+
+    setRateLimiterBackendForTests(new MemoryRateLimiter());
+    process.env.SCULRA_MAX_ACTIVE_RUNS_PER_USER = '3';
+    process.env.SCULRA_RL_TEST_RUNS_PER_MIN = '50';
+
+    vi.mocked(authz.requireProjectPermission).mockImplementation(async (_req, projectId) => ({
+      authContext: {
+        userId: 'user_race_test',
+        orgId: 'org_1',
+        internalOrgId: 'org-int-1',
+        isPersonalWorkspace: false,
+        membershipStatus: 'ACTIVE',
+        role: 'DEVELOPER',
+        orgRole: 'org:developer',
+        actorType: 'HUMAN_ACTOR',
+        permissions: new Set(),
+        clerkToken: 'tok',
+      },
+      project: { id: projectId, type: 'website', url: 'https://example.com' },
+    }));
+
+    vi.mocked(db.getTestRuns).mockResolvedValue([]);
+    let seq = 0;
+    vi.mocked(db.createTestRun).mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { id: `race-run-${++seq}`, status: 'queued' };
+    });
+
+    // Fire 8 concurrent requests against distinct projects: strictly 3 must acquire, 5 rejected with 429
+    const burst = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        createTestRunRoute(
+          new NextRequest('http://localhost/api/test-runs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ projectId: `proj-race-${idx}` }),
+          })
+        )
+      )
+    );
+
+    expect(burst.filter((r) => r.status === 201)).toHaveLength(3);
+    expect(burst.filter((r) => r.status === 429)).toHaveLength(5);
+
+    // Failed createTestRun must release its reserved slot cleanly using Postgres RPC path
+    resetMemoryConcurrencySlotsForTests();
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://local.supabase.test';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-key';
+    mockRpc.mockImplementation(async (fn: string) => {
+      if (fn === 'consume_rate_limit') {
+        return { data: [{ allowed: true, current_count: 1, remaining: 49, reset_at: new Date().toISOString() }], error: null };
+      }
+      if (fn === 'acquire_execution_concurrency_slot') {
+        return { data: [{ acquired: true, active_count: 1, limit_value: 3 }], error: null };
+      }
+      return { data: null, error: null };
+    });
+    vi.mocked(db.createTestRun).mockRejectedValueOnce(new Error('DB insert timeout'));
+
+    const failedCreate = await createTestRunRoute(
+      new NextRequest('http://localhost/api/test-runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId: 'proj-rollback' }),
+      })
+    );
+    expect(failedCreate.status).toBe(500);
+    expect(mockRpc).toHaveBeenCalledWith('release_execution_concurrency_slot', {
+      p_slot_key: expect.stringMatching(/^slot:TEST_RUN_USER:/),
+    });
   });
 });

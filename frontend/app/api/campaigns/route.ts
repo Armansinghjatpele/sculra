@@ -6,10 +6,12 @@ import { normalizeCampaignDomains } from '@/lib/campaigns/domains';
 import { validateTestUrl } from '../../../../shared/utils/security';
 import { checkUserRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
 import {
-  EXECUTION_RATE_LIMITS,
-  EXECUTION_CONCURRENCY_LIMITS,
+  getExecutionRateLimits,
+  getExecutionConcurrencyLimits,
   normalizeCampaignBudget,
-  countActiveCampaignsForUser,
+  acquireExecutionConcurrencySlot,
+  attachExecutionConcurrencySlot,
+  releaseExecutionConcurrencySlot,
   concurrencyQuotaExceededResponse,
 } from '@/lib/execution/budgets';
 
@@ -58,10 +60,17 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const requestedDomains = domains !== undefined ? domains : enabledDomains;
+    const canonicalDomains = normalizeCampaignDomains(requestedDomains, {
+      allowUndefinedDefault: true,
+    });
+
+    const rateLimits = getExecutionRateLimits();
+    const concurrencyLimits = getExecutionConcurrencyLimits();
     const rateLimit = await checkUserRateLimit(
       authContext.userId,
       'campaigns_create',
-      EXECUTION_RATE_LIMITS.campaignsCreate
+      rateLimits.campaignsCreate
     );
     if (!rateLimit.allowed) {
       return rateLimitExceededResponse(rateLimit, 'campaign creation');
@@ -75,32 +84,36 @@ export async function POST(req: NextRequest) {
       (c: any) => c.status === 'QUEUED' || c.status === 'PLANNING' || c.status === 'RUNNING'
     ).length;
 
-    if (activeProjectCampaigns >= EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerProject) {
+    const projectSlot = await acquireExecutionConcurrencySlot({
+      userId: projectId,
+      scope: 'CAMPAIGN_PROJECT',
+      limit: concurrencyLimits.maxActiveCampaignsPerProject,
+      visibleActiveCount: activeProjectCampaigns,
+    });
+    if (!projectSlot.acquired) {
       return concurrencyQuotaExceededResponse(
         'CONCURRENT_CAMPAIGN_LIMIT_EXCEEDED',
         'An active autonomous campaign is already queued or running for this project.',
-        EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerProject,
-        activeProjectCampaigns
+        concurrencyLimits.maxActiveCampaignsPerProject,
+        projectSlot.activeCount
       );
     }
 
-    const totalUserActiveCampaigns = await countActiveCampaignsForUser(
-      authContext.userId,
-      activeProjectCampaigns
-    );
-    if (totalUserActiveCampaigns >= EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser) {
+    const userSlot = await acquireExecutionConcurrencySlot({
+      userId: authContext.userId,
+      scope: 'CAMPAIGN_USER',
+      limit: concurrencyLimits.maxActiveCampaignsPerUser,
+      visibleActiveCount: activeProjectCampaigns,
+    });
+    if (!userSlot.acquired) {
+      await releaseExecutionConcurrencySlot(projectSlot);
       return concurrencyQuotaExceededResponse(
         'CONCURRENT_CAMPAIGN_LIMIT_EXCEEDED',
-        `Concurrent campaign limit reached (${totalUserActiveCampaigns}/${EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser} active campaigns).`,
-        EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser,
-        totalUserActiveCampaigns
+        `Concurrent campaign limit reached (${userSlot.activeCount}/${concurrencyLimits.maxActiveCampaignsPerUser} active campaigns).`,
+        concurrencyLimits.maxActiveCampaignsPerUser,
+        userSlot.activeCount
       );
     }
-
-    const requestedDomains = domains !== undefined ? domains : enabledDomains;
-    const canonicalDomains = normalizeCampaignDomains(requestedDomains, {
-      allowUndefinedDefault: true,
-    });
 
     const campaignConfig = {
       name: name || `${project.name} — Autonomous QA Campaign`,
@@ -116,7 +129,22 @@ export async function POST(req: NextRequest) {
       branch: project.branch || 'main',
     };
 
-    const campaign = await createCampaign(authContext.clerkToken, projectId, campaignConfig);
+    let campaign: any;
+    try {
+      campaign = await createCampaign(authContext.clerkToken, projectId, campaignConfig);
+      if (campaign?.id) {
+        await Promise.all([
+          attachExecutionConcurrencySlot(projectSlot, campaign.id),
+          attachExecutionConcurrencySlot(userSlot, campaign.id),
+        ]);
+      }
+    } catch (createErr) {
+      await Promise.all([
+        releaseExecutionConcurrencySlot(projectSlot),
+        releaseExecutionConcurrencySlot(userSlot),
+      ]);
+      throw createErr;
+    }
 
     return NextResponse.json(
       {

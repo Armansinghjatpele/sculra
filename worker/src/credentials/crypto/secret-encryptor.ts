@@ -25,7 +25,8 @@ export class SecretEncryptor {
       throw new Error('Secret to encrypt must be a non-empty string.');
     }
 
-    const key = KeyManager.getKey(keyVersion);
+    const normalizedVersion = (keyVersion || '').trim().toLowerCase();
+    const key = KeyManager.getKey(normalizedVersion);
     const iv = crypto.randomBytes(CREDENTIAL_POLICY.IV_LENGTH_BYTES);
 
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -41,7 +42,7 @@ export class SecretEncryptor {
       encryptedData: ciphertext.toString('hex'),
       iv: iv.toString('hex'),
       authTag: authTag.toString('hex'),
-      keyVersion,
+      keyVersion: normalizedVersion,
       algorithm: CREDENTIAL_POLICY.DEFAULT_ALGORITHM,
     };
   }

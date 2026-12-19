@@ -11,6 +11,7 @@ import {
   getActiveVaultKeyVersion,
   hasVaultKey,
   redactCredentialSecrets,
+  CredentialEncryptionConfigError,
 } from '../lib/credentials/crypto';
 import { normalizeCampaignDomains } from '../lib/campaigns/domains';
 import {
@@ -4842,7 +4843,12 @@ export async function rotateCredentialRecordKey(
     throw new Error('Encrypted credential secret envelope not found.');
   }
 
-  const previousKeyVersion = currentEnvelopeRow.key_version;
+  const previousKeyVersion = (currentEnvelopeRow.key_version || 'v1').trim().toLowerCase();
+  if (!hasVaultKey(previousKeyVersion)) {
+    throw new CredentialEncryptionConfigError(
+      `Cannot rotate credential: existing key version "${previousKeyVersion}" is unavailable to decrypt the current secret.`
+    );
+  }
   const previousEnvelopeSnapshot = { ...currentEnvelopeRow };
   const actor = initiatedBy || userRole || 'ADMIN';
   const { data: pendingRot, error: rotInsertErr } = await serviceClient

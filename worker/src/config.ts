@@ -6,6 +6,7 @@
 
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { StartupConfigurationError } from './errors';
+import { decodeStrictVaultKeyMaterial } from './credentials/crypto/key-manager';
 
 export type VariableClassification =
   | 'REQUIRED'
@@ -301,21 +302,11 @@ export function validateWorkerVaultConfig(
   }
 
   const assertKeyFormat = (candidate: string, sourceVarName: string) => {
-    const trimmed = candidate.trim();
-    if (!trimmed) {
+    try {
+      decodeStrictVaultKeyMaterial(candidate, sourceVarName);
+    } catch {
       throw new StartupConfigurationError(
-        `Vault encryption key in "${sourceVarName}" is empty.`
-      );
-    }
-    if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
-      throw new StartupConfigurationError(
-        `Vault encryption key in "${sourceVarName}" is malformed (contains whitespace or control characters).`
-      );
-    }
-    const isHex64 = /^[0-9a-fA-F]{64}$/.test(trimmed);
-    if (!isHex64 && trimmed.length < 16) {
-      throw new StartupConfigurationError(
-        `Vault encryption key in "${sourceVarName}" is malformed (requires 64-character hex or at least 16 characters).`
+        `Vault encryption key in "${sourceVarName}" is malformed (requires a 64-character hex key or a canonical 32-byte base64 key with no whitespace).`
       );
     }
   };
@@ -326,6 +317,12 @@ export function validateWorkerVaultConfig(
   if (rawVersioned !== undefined) {
     assertKeyFormat(rawVersioned, versionedEnvName);
     resolvedActiveKey = true;
+  }
+
+  for (const [envName, envVal] of Object.entries(env)) {
+    if (envName.startsWith('SCULRA_VAULT_KEY_') && envVal !== undefined) {
+      assertKeyFormat(envVal, envName);
+    }
   }
 
   if (env.SCULRA_VAULT_KEYS !== undefined) {
@@ -339,9 +336,9 @@ export function validateWorkerVaultConfig(
     } catch {
       throw new StartupConfigurationError('SCULRA_VAULT_KEYS must be valid JSON.');
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
       throw new StartupConfigurationError(
-        'SCULRA_VAULT_KEYS must be a JSON object mapping key versions to encryption keys.'
+        'SCULRA_VAULT_KEYS must be a non-empty JSON object mapping key versions to encryption keys.'
       );
     }
     for (const [ver, val] of Object.entries(parsed as Record<string, unknown>)) {
@@ -365,7 +362,7 @@ export function validateWorkerVaultConfig(
   }
 
   const strictRequired = isProduction || env.SCULRA_REQUIRE_VAULT_KEY === 'true';
-  if (strictRequired && !resolvedActiveKey) {
+  if ((strictRequired || rawVersion !== undefined) && !resolvedActiveKey) {
     throw new StartupConfigurationError(
       `Required vault encryption key is missing for active key version "${activeVaultKeyVersion}". Configure SCULRA_VAULT_ENCRYPTION_KEY, ${versionedEnvName}, or SCULRA_VAULT_KEYS.`
     );

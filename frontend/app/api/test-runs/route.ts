@@ -5,10 +5,13 @@ import { createTestRun, getTestRuns } from '@/services/db';
 import { validateServerUrlWithDns } from '@/lib/security/url-ssrf';
 import { checkUserRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
 import {
-  EXECUTION_RATE_LIMITS,
-  EXECUTION_CONCURRENCY_LIMITS,
-  countActiveTestRunsForUser,
+  getExecutionRateLimits,
+  getExecutionConcurrencyLimits,
+  acquireExecutionConcurrencySlot,
+  attachExecutionConcurrencySlot,
+  releaseExecutionConcurrencySlot,
   concurrencyQuotaExceededResponse,
+  ConcurrencySlotHandle,
 } from '@/lib/execution/budgets';
 
 export async function POST(req: NextRequest) {
@@ -80,11 +83,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Enforce user-keyed distributed rate limit & cross-project/cross-org concurrency cap
+    // 4. Enforce user-keyed distributed rate limit & atomic concurrency reservation
+    const rateLimits = getExecutionRateLimits();
+    const concurrencyLimits = getExecutionConcurrencyLimits();
     const rateLimit = await checkUserRateLimit(
       authContext.userId,
       'test_runs_create',
-      EXECUTION_RATE_LIMITS.testRunsCreate
+      rateLimits.testRunsCreate
     );
     if (!rateLimit.allowed) {
       return rateLimitExceededResponse(rateLimit, 'test run creation');
@@ -93,26 +98,40 @@ export async function POST(req: NextRequest) {
     const visibleActiveRunsCount = existingRuns.filter(
       (r) => r.status === 'queued' || r.status === 'running'
     ).length;
-    const totalUserActiveRuns = await countActiveTestRunsForUser(
-      authContext.userId,
-      visibleActiveRunsCount
-    );
-    if (totalUserActiveRuns >= EXECUTION_CONCURRENCY_LIMITS.maxActiveTestRunsPerUser) {
+
+    const slot = await acquireExecutionConcurrencySlot({
+      userId: authContext.userId,
+      scope: 'TEST_RUN_USER',
+      limit: concurrencyLimits.maxActiveTestRunsPerUser,
+      visibleActiveCount: visibleActiveRunsCount,
+    });
+
+    if (!slot.acquired) {
       return concurrencyQuotaExceededResponse(
         'CONCURRENT_RUN_LIMIT_EXCEEDED',
-        `Concurrent execution limit reached (${totalUserActiveRuns}/${EXECUTION_CONCURRENCY_LIMITS.maxActiveTestRunsPerUser} active test runs). Wait for a run to finish or cancel one before starting another.`,
-        EXECUTION_CONCURRENCY_LIMITS.maxActiveTestRunsPerUser,
-        totalUserActiveRuns
+        `Concurrent execution limit reached (${slot.activeCount}/${concurrencyLimits.maxActiveTestRunsPerUser} active test runs). Wait for a run to finish or cancel one before starting another.`,
+        concurrencyLimits.maxActiveTestRunsPerUser,
+        slot.activeCount
       );
     }
 
-    // 5. Create test_run record (Derived auth context: created_by and organization_id)
-    const testRun = await createTestRun(authContext.clerkToken, {
-      projectId,
-      clerkUserId: authContext.userId,
-      clerkOrgId: authContext.orgId,
-      triggerType: 'manual',
-    });
+    // 5. Create test_run record cleanly inside atomic reservation lifecycle
+    let testRun: { id: string; status: string };
+    try {
+      testRun = await createTestRun(authContext.clerkToken, {
+        projectId,
+        clerkUserId: authContext.userId,
+        clerkOrgId: authContext.orgId,
+        triggerType: 'manual',
+      });
+      await attachExecutionConcurrencySlot(slot, testRun.id);
+    } catch (createErr) {
+      await releaseExecutionConcurrencySlot(slot);
+      throw createErr;
+    }
+
+    // Keep unused import type satisfied across build configs
+    void (null as ConcurrencySlotHandle | null);
 
     // 5. Return test run ID immediately to client without blocking
     return NextResponse.json(

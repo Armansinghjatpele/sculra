@@ -1,5 +1,13 @@
+import crypto from 'crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseServiceClient } from '@/lib/supabase';
+
+export function isProductionEnvironment(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'production'
+  );
+}
 
 export interface RateLimitPolicy {
   limit: number;
@@ -31,9 +39,16 @@ export class RateLimiterUnavailableError extends Error {
 }
 
 export function buildUserRateLimitKey(userId: string, scope: string): string {
-  const safeUser = String(userId || 'anonymous').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const rawUser = String(userId || 'anonymous').trim();
   const safeScope = String(scope || 'default').replace(/[^a-zA-Z0-9:_-]/g, '_');
-  return `sculra:rl:user:${safeUser}:${safeScope}`;
+
+  // If userId contains PII markers (like '@' email) or unusually long/untrusted input, hash opaquely
+  if (rawUser.includes('@') || !/^[a-zA-Z0-9_-]{1,64}$/.test(rawUser)) {
+    const hashed = crypto.createHash('sha256').update(rawUser).digest('hex').slice(0, 24);
+    return `sculra:rl:u:${hashed}:${safeScope}`;
+  }
+
+  return `sculra:rl:user:${rawUser}:${safeScope}`;
 }
 
 export class UpstashRedisRateLimiter implements IRateLimiterBackend {
@@ -205,10 +220,7 @@ export function resolveRateLimiterBackend(): IRateLimiterBackend {
     return new PostgresRpcRateLimiter();
   }
 
-  if (
-    process.env.NODE_ENV !== 'production' ||
-    process.env.SCULRA_ALLOW_MEMORY_RATE_LIMIT === 'true'
-  ) {
+  if (!isProductionEnvironment()) {
     return defaultMemoryLimiter;
   }
 
@@ -219,8 +231,9 @@ export function resolveRateLimiterBackend(): IRateLimiterBackend {
 
 /**
  * Checks and consumes one token for the specified authenticated user + operation scope.
- * Always keyed by user identity (`user:<userId>:<scope>`) so switching/creating orgs or
- * projects cannot bypass rate limits.
+ * Always keyed by user identity so switching/creating orgs or projects cannot bypass rate limits.
+ * In production, fails closed (never falls back to process memory); if Upstash Redis fails and
+ * Postgres service-role RPC is configured, fails over cleanly to durable Postgres.
  */
 export async function checkUserRateLimit(
   userId: string,
@@ -233,13 +246,23 @@ export async function checkUserRateLimit(
   try {
     return await backend.consume(bucketKey, policy);
   } catch (err) {
-    // If durable Redis fails in non-prod, fall back cleanly; in prod fail closed!
-    if (
-      process.env.NODE_ENV !== 'production' ||
-      process.env.SCULRA_ALLOW_MEMORY_RATE_LIMIT === 'true'
-    ) {
+    // If Upstash Redis is unavailable and durable Postgres RPC is configured, fail over cleanly to Postgres
+    const hasPostgres = Boolean(
+      (process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL) &&
+        process.env.SUPABASE_SERVICE_ROLE_KEY
+    );
+    if (backend.name === 'upstash-redis' && hasPostgres) {
+      try {
+        return await new PostgresRpcRateLimiter().consume(bucketKey, policy);
+      } catch {
+        // Fall through to fail-closed check below
+      }
+    }
+
+    if (!isProductionEnvironment()) {
       return defaultMemoryLimiter.consume(bucketKey, policy);
     }
+
     throw new RateLimiterUnavailableError(
       `Production distributed rate limit failure (${backend.name}): ${
         err instanceof Error ? err.message : 'unavailable'

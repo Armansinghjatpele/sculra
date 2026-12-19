@@ -5948,5 +5948,192 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         await adminClient.from('production_signals').delete().in('id', [sigAId, sigBId]);
       }
     });
+
+    it('Scenario 49 (Prompt 92/93 Migrations #32 & #33): test-evidence Storage bucket is private and enforces tenant/project/personal RLS', async () => {
+      if (!preflight.config?.isLocal) {
+        return;
+      }
+
+      const { data: bucket, error: bucketErr } = await adminClient.storage.getBucket('test-evidence');
+      expect(bucketErr).toBeNull();
+      expect(bucket?.public).toBe(false);
+
+      const personalRunCId = crypto.randomUUID();
+      const orgKeyA = `org/${testOrgAId}/${testProjectAId}/${testRunAId}/p93_ev_a.png`;
+      const orgKeyB = `org/${testOrgBId}/${testProjectBId}/${testRunBId}/p93_ev_b.png`;
+      const personalKeyC = `personal/${testPersonalProjectCId}/${personalRunCId}/p93_ev_c.png`;
+      const samplePng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+      );
+
+      try {
+        const upA = await adminClient.storage
+          .from('test-evidence')
+          .upload(orgKeyA, samplePng, { contentType: 'image/png', upsert: true });
+        expect(upA.error).toBeNull();
+
+        const upB = await adminClient.storage
+          .from('test-evidence')
+          .upload(orgKeyB, samplePng, { contentType: 'image/png', upsert: true });
+        expect(upB.error).toBeNull();
+
+        const upC = await adminClient.storage
+          .from('test-evidence')
+          .upload(personalKeyC, samplePng, { contentType: 'image/png', upsert: true });
+        expect(upC.error).toBeNull();
+
+        // Tenant A reads own evidence, Tenant B denied reading Tenant A evidence
+        const dlA = await tenantAClient.storage.from('test-evidence').download(orgKeyA);
+        expect(dlA.error).toBeNull();
+        const dlBCross = await tenantBClient.storage.from('test-evidence').download(orgKeyA);
+        expect(dlBCross.error).toBeTruthy();
+
+        // Personal owner C reads own personal evidence; another user D and Tenant B denied
+        const dlC = await personalUserCClient.storage.from('test-evidence').download(personalKeyC);
+        expect(dlC.error).toBeNull();
+        if (personalUserDClient) {
+          const dlDCross = await personalUserDClient.storage.from('test-evidence').download(personalKeyC);
+          expect(dlDCross.error).toBeTruthy();
+        }
+        const dlOrgBCrossPersonal = await tenantBClient.storage.from('test-evidence').download(personalKeyC);
+        expect(dlOrgBCrossPersonal.error).toBeTruthy();
+
+        // Anon cannot read or write private evidence
+        const dlAnon = await unauthenticatedClient.storage.from('test-evidence').download(orgKeyA);
+        expect(dlAnon.error).toBeTruthy();
+        const upAnon = await unauthenticatedClient.storage
+          .from('test-evidence')
+          .upload(`org/${testOrgAId}/${testProjectAId}/${testRunAId}/anon_forbidden.png`, samplePng, {
+            contentType: 'image/png',
+          });
+        expect(upAnon.error).toBeTruthy();
+
+        // Authenticated user cannot write or delete evidence directly (service_role only)
+        const upAuthDirect = await tenantAClient.storage
+          .from('test-evidence')
+          .upload(`org/${testOrgAId}/${testProjectAId}/${testRunAId}/direct_write_denied.png`, samplePng, {
+            contentType: 'image/png',
+          });
+        expect(upAuthDirect.error).toBeTruthy();
+        const delAuthDirect = await tenantAClient.storage.from('test-evidence').remove([orgKeyA]);
+        expect(delAuthDirect.data?.length ?? 0).toBe(0);
+
+        // Traversal & unexpected nested path depth denied even via authenticated client
+        const traversalSigned = await tenantAClient.storage
+          .from('test-evidence')
+          .createSignedUrl(`org/${testOrgAId}/../${testOrgBId}/${testRunBId}/p93_ev_b.png`, 60);
+        expect(traversalSigned.error).toBeTruthy();
+        const nestedDepthDl = await tenantAClient.storage
+          .from('test-evidence')
+          .download(`org/${testOrgAId}/${testProjectAId}/${testRunAId}/nested/extra.png`);
+        expect(nestedDepthDl.error).toBeTruthy();
+      } finally {
+        await adminClient.storage.from('test-evidence').remove([orgKeyA, orgKeyB, personalKeyC]);
+      }
+    });
+
+    it('Scenario 50 (Prompt 92/93 Migrations #32 & #33): rate-limit, atomic concurrency reservation, and deletion audit RPCs enforce service_role-only access and PG atomicity', async () => {
+      if (!preflight.config?.isLocal) {
+        return;
+      }
+
+      const testUserId = `user_p93_rpc_${crypto.randomUUID().slice(0, 8)}`;
+      const rlKey = `sculra:rl:p93:${crypto.randomUUID().slice(0, 8)}`;
+      const acquiredKeys: string[] = [];
+
+      // 1. Anon and Authenticated clients strictly denied invoking internal RPCs (42501)
+      const anonRl = await unauthenticatedClient.rpc('consume_rate_limit', {
+        p_bucket_key: rlKey,
+        p_limit: 5,
+        p_window_seconds: 60,
+      });
+      expect(anonRl.error?.code).toBe('42501');
+
+      const authSlot = await tenantAClient.rpc('acquire_execution_concurrency_slot', {
+        p_user_id: testUserId,
+        p_scope: 'TEST_RUN_USER',
+        p_slot_key: `slot:auth:forbidden:${crypto.randomUUID()}`,
+        p_limit: 3,
+        p_ttl_seconds: 60,
+      });
+      expect(authSlot.error?.code).toBe('42501');
+
+      const authAudit = await tenantAClient.rpc('record_deletion_audit', {
+        p_target_type: 'PROJECT',
+        p_target_id: testProjectAId,
+        p_actor_user_id: userAId,
+        p_organization_id: testOrgAId,
+        p_status: 'STARTED',
+        p_storage_objects_deleted: 0,
+        p_metadata: {},
+      });
+      expect(authAudit.error?.code).toBe('42501');
+
+      // 2. Service_role enforces atomic rate-limit counter and concurrent slot reservation burst
+      try {
+        const rl1 = await adminClient.rpc('consume_rate_limit', {
+          p_bucket_key: rlKey,
+          p_limit: 2,
+          p_window_seconds: 60,
+        });
+        const rl2 = await adminClient.rpc('consume_rate_limit', {
+          p_bucket_key: rlKey,
+          p_limit: 2,
+          p_window_seconds: 60,
+        });
+        const rl3 = await adminClient.rpc('consume_rate_limit', {
+          p_bucket_key: rlKey,
+          p_limit: 2,
+          p_window_seconds: 60,
+        });
+        expect(rl1.data?.[0]?.allowed).toBe(true);
+        expect(rl2.data?.[0]?.allowed).toBe(true);
+        expect(rl3.data?.[0]?.allowed).toBe(false);
+
+        const slotKeys = Array.from({ length: 5 }, (_, i) => `slot:burst:${i}:${crypto.randomUUID()}`);
+        const burst = await Promise.all(
+          slotKeys.map(async (slotKey) => {
+            const res = await adminClient.rpc('acquire_execution_concurrency_slot', {
+              p_user_id: testUserId,
+              p_scope: 'TEST_RUN_USER',
+              p_slot_key: slotKey,
+              p_limit: 2,
+              p_ttl_seconds: 120,
+            });
+            if (res.data?.[0]?.acquired) {
+              acquiredKeys.push(slotKey);
+            }
+            return res;
+          })
+        );
+
+        const acquiredCount = burst.filter((r) => r.data?.[0]?.acquired === true).length;
+        const rejectedCount = burst.filter((r) => r.data?.[0]?.acquired === false).length;
+        expect(acquiredCount).toBe(2);
+        expect(rejectedCount).toBe(3);
+
+        // Releasing one slot allows next reservation
+        await adminClient.rpc('release_execution_concurrency_slot', {
+          p_slot_key: acquiredKeys.pop(),
+        });
+        const refillKey = `slot:refill:${crypto.randomUUID()}`;
+        const refillRes = await adminClient.rpc('acquire_execution_concurrency_slot', {
+          p_user_id: testUserId,
+          p_scope: 'TEST_RUN_USER',
+          p_slot_key: refillKey,
+          p_limit: 2,
+          p_ttl_seconds: 120,
+        });
+        expect(refillRes.data?.[0]?.acquired).toBe(true);
+        acquiredKeys.push(refillKey);
+      } finally {
+        await Promise.all(
+          acquiredKeys.map((k) =>
+            adminClient.rpc('release_execution_concurrency_slot', { p_slot_key: k })
+          )
+        );
+      }
+    });
   });
 });

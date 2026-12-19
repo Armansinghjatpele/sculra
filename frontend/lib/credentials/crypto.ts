@@ -71,32 +71,56 @@ export function getActiveVaultKeyVersion(): string {
   return (process.env.SCULRA_ACTIVE_KEY_VERSION || DEFAULT_KEY_VERSION).trim().toLowerCase();
 }
 
-function normalizeKeyMaterial(raw: string, sourceLabel: string): Buffer {
+function decodeVaultKeyMaterial(raw: string, sourceLabel: string): Buffer {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new CredentialEncryptionConfigError(`Vault encryption key from ${sourceLabel} is empty.`);
   }
-  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
-    return Buffer.from(trimmed, 'hex');
-  }
-  if (trimmed.length < 16) {
+  if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
     throw new CredentialEncryptionConfigError(
-      `Vault encryption key from ${sourceLabel} is invalid: minimum length requirement not met.`
+      `Vault encryption key from ${sourceLabel} is malformed (contains whitespace or control characters).`
     );
   }
-  return crypto.createHash('sha256').update(trimmed, 'utf8').digest();
+
+  // 1. Unambiguous 64-character hex string -> exact 32-byte key
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    const hexBuf = Buffer.from(trimmed, 'hex');
+    if (hexBuf.length !== 32) {
+      throw new CredentialEncryptionConfigError(
+        `Vault encryption key from ${sourceLabel} did not decode to 32 bytes.`
+      );
+    }
+    return hexBuf;
+  }
+
+  // 2. Canonical 32-byte base64 or base64url (44 chars ending '=' or 43 unpadded chars)
+  const isBase64Shape = /^(?:[A-Za-z0-9+/]{43}=|[A-Za-z0-9+/]{43}|[A-Za-z0-9_-]{43}=|[A-Za-z0-9_-]{43})$/.test(
+    trimmed
+  );
+  if (isBase64Shape) {
+    const stdUnpadded = trimmed.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+    const canonicalBase64 = `${stdUnpadded}=`;
+    const decoded = Buffer.from(canonicalBase64, 'base64');
+    if (decoded.length === 32 && decoded.toString('base64') === canonicalBase64) {
+      return decoded;
+    }
+  }
+
+  throw new CredentialEncryptionConfigError(
+    `Vault encryption key from ${sourceLabel} is invalid: requires a 64-character hex key or a canonical 32-byte base64 key.`
+  );
 }
 
 export function resolveVaultKey(version: string = getActiveVaultKeyVersion()): Buffer {
   const normalizedVer = version.trim().toLowerCase();
-  if (!normalizedVer) {
-    throw new CredentialEncryptionConfigError('Encryption key version must be a non-empty identifier.');
+  if (!normalizedVer || !/^[a-z0-9_-]{1,32}$/.test(normalizedVer)) {
+    throw new CredentialEncryptionConfigError('Encryption key version must be a valid non-empty identifier.');
   }
 
   const envKeyName = `SCULRA_VAULT_KEY_${normalizedVer.toUpperCase()}`;
   const versionedEnv = process.env[envKeyName];
   if (versionedEnv !== undefined && versionedEnv !== '') {
-    return normalizeKeyMaterial(versionedEnv, envKeyName);
+    return decodeVaultKeyMaterial(versionedEnv, envKeyName);
   }
 
   if (process.env.SCULRA_VAULT_KEYS) {
@@ -109,16 +133,16 @@ export function resolveVaultKey(version: string = getActiveVaultKeyVersion()): B
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new CredentialEncryptionConfigError('SCULRA_VAULT_KEYS must be a JSON object mapping versions to keys.');
     }
-    const candidate =
-      (parsed as Record<string, unknown>)[normalizedVer] ??
-      (parsed as Record<string, unknown>)[version];
-    if (typeof candidate === 'string') {
-      return normalizeKeyMaterial(candidate, `SCULRA_VAULT_KEYS[${normalizedVer}]`);
+    const matchingEntry = Object.entries(parsed as Record<string, unknown>).find(
+      ([k]) => k.trim().toLowerCase() === normalizedVer
+    );
+    if (matchingEntry && typeof matchingEntry[1] === 'string') {
+      return decodeVaultKeyMaterial(matchingEntry[1], `SCULRA_VAULT_KEYS[${normalizedVer}]`);
     }
   }
 
   if (normalizedVer === 'v1' && process.env.SCULRA_VAULT_ENCRYPTION_KEY !== undefined && process.env.SCULRA_VAULT_ENCRYPTION_KEY !== '') {
-    return normalizeKeyMaterial(process.env.SCULRA_VAULT_ENCRYPTION_KEY, 'SCULRA_VAULT_ENCRYPTION_KEY');
+    return decodeVaultKeyMaterial(process.env.SCULRA_VAULT_ENCRYPTION_KEY, 'SCULRA_VAULT_ENCRYPTION_KEY');
   }
 
   // Deterministic seed allowed only in explicit local dev/test unless SCULRA_REQUIRE_VAULT_KEY is enabled.

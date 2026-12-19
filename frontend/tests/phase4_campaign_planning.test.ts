@@ -20,6 +20,7 @@ import {
   normalizeCampaignDomains,
   CampaignDomainValidationError,
 } from '../lib/campaigns/domains';
+import { resetMemoryConcurrencySlotsForTests } from '../lib/execution/budgets';
 import { POST as createCampaignRoute, GET as listCampaignsRoute } from '../app/api/campaigns/route';
 
 describe('Phase 4 — Campaign Domain Normalization & Creation Integrity', () => {
@@ -31,6 +32,7 @@ describe('Phase 4 — Campaign Domain Normalization & Creation Integrity', () =>
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetMemoryConcurrencySlotsForTests();
     insertedCampaigns = [];
 
     mockAuth.mockResolvedValue({

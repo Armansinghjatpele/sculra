@@ -5,9 +5,11 @@ import { getCampaign, getProject, getProjectCampaigns } from '@/services/db';
 import { getSupabaseUserClient } from '@/lib/supabase';
 import { checkUserRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
 import {
-  EXECUTION_RATE_LIMITS,
-  EXECUTION_CONCURRENCY_LIMITS,
-  countActiveCampaignsForUser,
+  getExecutionRateLimits,
+  getExecutionConcurrencyLimits,
+  acquireExecutionConcurrencySlot,
+  attachExecutionConcurrencySlot,
+  releaseExecutionConcurrencySlot,
   concurrencyQuotaExceededResponse,
 } from '@/lib/execution/budgets';
 
@@ -44,10 +46,12 @@ export async function POST(
       );
     }
 
+    const rateLimits = getExecutionRateLimits();
+    const concurrencyLimits = getExecutionConcurrencyLimits();
     const rateLimit = await checkUserRateLimit(
       authContext.userId,
       'campaigns_start',
-      EXECUTION_RATE_LIMITS.campaignsStart
+      rateLimits.campaignsStart
     );
     if (!rateLimit.allowed) {
       return rateLimitExceededResponse(rateLimit, 'campaign execution start');
@@ -60,16 +64,19 @@ export async function POST(
     const activeProjectCampaigns = (projectCampaigns || []).filter(
       (c: any) => c.id !== id && (c.status === 'QUEUED' || c.status === 'PLANNING' || c.status === 'RUNNING')
     ).length;
-    const totalUserActiveCampaigns = await countActiveCampaignsForUser(
-      authContext.userId,
-      activeProjectCampaigns
-    );
-    if (totalUserActiveCampaigns >= EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser) {
+
+    const slot = await acquireExecutionConcurrencySlot({
+      userId: authContext.userId,
+      scope: 'CAMPAIGN_USER',
+      limit: concurrencyLimits.maxActiveCampaignsPerUser,
+      visibleActiveCount: activeProjectCampaigns,
+    });
+    if (!slot.acquired) {
       return concurrencyQuotaExceededResponse(
         'CONCURRENT_CAMPAIGN_LIMIT_EXCEEDED',
-        `Concurrent campaign limit reached (${totalUserActiveCampaigns}/${EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser} active campaigns).`,
-        EXECUTION_CONCURRENCY_LIMITS.maxActiveCampaignsPerUser,
-        totalUserActiveCampaigns
+        `Concurrent campaign limit reached (${slot.activeCount}/${concurrencyLimits.maxActiveCampaignsPerUser} active campaigns).`,
+        concurrencyLimits.maxActiveCampaignsPerUser,
+        slot.activeCount
       );
     }
 
@@ -84,12 +91,15 @@ export async function POST(
       .eq('id', id);
 
     if (updateError) {
+      await releaseExecutionConcurrencySlot(slot);
       console.warn('[Supabase update campaign start]:', updateError.message);
       return NextResponse.json(
         { success: false, error: `Failed to queue campaign execution: ${updateError.message}` },
         { status: 500 }
       );
     }
+
+    await attachExecutionConcurrencySlot(slot, id);
 
     return NextResponse.json({
       success: true,
