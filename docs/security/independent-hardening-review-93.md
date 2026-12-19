@@ -87,7 +87,8 @@ An independent security review of Prompt 92's implementation confirmed baseline 
 | `pnpm --filter frontend test` | **PASS (Units) / SKIPPED (PG Live)** | **`39` passed, `1` skipped (`40` files)**; **`410` unit/route tests passed**, **`50` PG live scenarios skipped** (`supabase_tenant_isolation.integration.test.ts`) |
 | `pnpm build` | **PASS** | `worker` `tsc` Done; `frontend` Next.js 16.3.0 Turbopack compiled & prerendered `66/66` static pages clean |
 | `docker info` / `supabase migration up --local` / `test:rls:isolated -- --local` | **BLOCKED (Host Docker)** | Local `dockerDesktopLinuxEngine` pipe unavailable on Windows host due to un-dismissed lingering `com.docker.backend.exe` confirmation modal (`pid` termination prohibited without authorization) |
-| CI Workflow Run (`50085490095`, baseline prior to Prompt 93 push) | **PASS** | Baseline commit `fb11f9c7b037eacec0c673c0e6d2ffb7a539bc4b` verified green; Prompt 93 push CI run recorded separately |
+| CI Workflow Run (`50085490095`, `ci.yml` baseline) | **PASS** | `Verify & Build` succeeded on baseline `fb11f9c7b037eacec0c673c0e6d2ffb7a539bc4b` |
+| Scheduled Run (`50264178501`, `daily-maintenance.yml` on `fb11f9c7`) | **FAIL (Investigated)** | Step 9 (`Execute Daily Maintenance`) exited `1` (`2026-12-18T09:14:08Z`). Raw runner stderr requires GitHub Actions auth (`gh` CLI absent), while workflow inspection confirmed `.github/workflows/daily-maintenance.yml` ran `daily-maintenance.ts` (`pnpm test` with Playwright E2E) without `Install Playwright Chromium`. Added Playwright cache & Chromium install to `daily-maintenance.yml`. |
 
 ---
 
