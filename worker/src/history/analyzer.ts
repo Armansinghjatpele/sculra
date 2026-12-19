@@ -31,6 +31,7 @@ import { TrendAnalyzer } from './trends';
 import { CoverageTrendTracker } from './coverage';
 import { HistoricalAIInterpreter } from './ai-interpreter';
 import { ProductModel } from '../product/types';
+import { AIQABudgetTracker } from '../ai-qa/budget';
 import OpenAI from 'openai';
 
 export interface HistoricalAnalysisInput {
@@ -42,6 +43,7 @@ export interface HistoricalAnalysisInput {
   aiClient?: OpenAI;
   apiKey?: string;
   aiModel?: string;
+  budgetTracker?: AIQABudgetTracker;
 }
 
 export class HistoricalAnalyzer {
@@ -360,6 +362,7 @@ export class HistoricalAnalyzer {
         client: input.aiClient,
         apiKey: input.apiKey,
         model: input.aiModel,
+        budgetTracker: input.budgetTracker,
       });
       summary.narrativeSummary = aiInterpretation.executiveSummary;
     }

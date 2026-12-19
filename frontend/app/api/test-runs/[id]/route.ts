@@ -52,10 +52,34 @@ export async function GET(
       projectOwnership
     );
 
+    const screenshots = evidence.filter((item) => item.type === 'screenshot');
+    const availableScreenshots = screenshots.filter((item) => Boolean(item.signedUrl)).length;
+    const unavailableScreenshots = screenshots.length - availableScreenshots;
+    const hasDegradationNotice = evidence.some(
+      (item) => item.type === 'observation' && item.title === 'Evidence Persistence Degraded'
+    );
+
+    let persistenceStatus: 'COMPLETE' | 'DEGRADED' | 'FAILED' | 'NONE' = 'NONE';
+    if (screenshots.length === 0) {
+      persistenceStatus = hasDegradationNotice ? 'FAILED' : 'NONE';
+    } else if (unavailableScreenshots === 0 && !hasDegradationNotice) {
+      persistenceStatus = 'COMPLETE';
+    } else if (availableScreenshots > 0) {
+      persistenceStatus = 'DEGRADED';
+    } else {
+      persistenceStatus = 'FAILED';
+    }
+
     return NextResponse.json({
       success: true,
       testRun,
       evidence,
+      evidenceSummary: {
+        totalScreenshots: screenshots.length,
+        availableScreenshots,
+        unavailableScreenshots,
+        persistenceStatus,
+      },
       issues,
       signals: signals || [],
     });

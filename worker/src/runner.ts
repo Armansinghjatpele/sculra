@@ -66,6 +66,28 @@ import {
   QASignalRecord,
 } from './history';
 
+export function getMaxScreenshotsPerRun(): number {
+  const raw = Number(process.env.SCULRA_MAX_SCREENSHOTS_PER_RUN || 100);
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 100;
+}
+
+export function pushBoundedScreenshot(
+  screenshots: CapturedScreenshot[],
+  screenshot: CapturedScreenshot,
+  capState: { max: number; warned: boolean },
+  logger?: WorkerLogger
+): boolean {
+  if (screenshots.length >= capState.max) {
+    if (!capState.warned) {
+      capState.warned = true;
+      logger?.warn('runner_screenshot_buffer_capped', { maxScreenshots: capState.max });
+    }
+    return false;
+  }
+  screenshots.push(screenshot);
+  return true;
+}
+
 export class BrowserRunner {
   private testRunId: string;
   private projectId?: string;
@@ -141,6 +163,7 @@ export class BrowserRunner {
     const consoleErrors: CapturedConsoleError[] = [];
     const networkErrors: CapturedNetworkError[] = [];
     const screenshots: CapturedScreenshot[] = [];
+    const screenshotCap = { max: getMaxScreenshotsPerRun(), warned: false };
 
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
@@ -328,12 +351,17 @@ export class BrowserRunner {
           type: 'png',
         });
 
-        screenshots.push({
-          title: `Initial Viewport Capture — ${pageTitle || 'Page'}`,
-          buffer,
-          mimeType: 'image/png',
-          timestamp: new Date().toISOString(),
-        });
+        pushBoundedScreenshot(
+          screenshots,
+          {
+            title: `Initial Viewport Capture — ${pageTitle || 'Page'}`,
+            buffer,
+            mimeType: 'image/png',
+            timestamp: new Date().toISOString(),
+          },
+          screenshotCap,
+          this.logger
+        );
         this.logger.log('screenshot_captured', { sizeBytes: buffer.length });
       } catch (screenshotErr: any) {
         this.logger.warn('screenshot_capture_failed', {
@@ -362,7 +390,7 @@ export class BrowserRunner {
         // Collect discovery evidence into runner result
         for (const discoveredPage of applicationMap.pages) {
           if (discoveredPage.screenshot) {
-            screenshots.push(discoveredPage.screenshot);
+            pushBoundedScreenshot(screenshots, discoveredPage.screenshot, screenshotCap, this.logger);
           }
           for (const cErr of discoveredPage.consoleErrors) {
             if (!consoleErrors.some((e) => e.message === cErr.message && e.url === cErr.url)) {
@@ -380,7 +408,7 @@ export class BrowserRunner {
         if (applicationMap.responsiveCaptures) {
           for (const rCap of applicationMap.responsiveCaptures) {
             if (rCap.screenshot) {
-              screenshots.push(rCap.screenshot);
+              pushBoundedScreenshot(screenshots, rCap.screenshot, screenshotCap, this.logger);
             }
           }
         }
@@ -405,7 +433,7 @@ export class BrowserRunner {
             for (const jRes of journeyResults) {
               for (const step of jRes.steps) {
                 if (step.screenshot) {
-                  screenshots.push(step.screenshot);
+                  pushBoundedScreenshot(screenshots, step.screenshot, screenshotCap, this.logger);
                 }
                 for (const cErr of step.consoleErrors) {
                   if (!consoleErrors.some((e) => e.message === cErr.message && e.url === cErr.url)) {
@@ -451,13 +479,18 @@ export class BrowserRunner {
             // Collect visual snapshots as screenshots
             for (const snap of visualResult.snapshots) {
               if (snap.buffer) {
-                screenshots.push({
-                  title: `Responsive Viewport: ${snap.viewport.name.toUpperCase()} (${snap.viewport.width}x${snap.viewport.height}) — ${snap.pageUrl}`,
-                  buffer: snap.buffer,
-                  mimeType: 'image/png',
-                  timestamp: snap.capturedAt,
-                  viewportName: snap.viewport.name as any,
-                });
+                pushBoundedScreenshot(
+                  screenshots,
+                  {
+                    title: `Responsive Viewport: ${snap.viewport.name.toUpperCase()} (${snap.viewport.width}x${snap.viewport.height}) — ${snap.pageUrl}`,
+                    buffer: snap.buffer,
+                    mimeType: 'image/png',
+                    timestamp: snap.capturedAt,
+                    viewportName: snap.viewport.name as any,
+                  },
+                  screenshotCap,
+                  this.logger
+                );
               }
             }
           } catch (visualErr: any) {
@@ -479,6 +512,7 @@ export class BrowserRunner {
               config: this.options.aiQaConfig,
               logger: this.logger,
               allowLocalhost: this.options.allowLocalhost,
+              budgetTracker: this.options.aiBudgetTracker,
             });
 
             const aiOutput = await aiOrchestrator.execute(
@@ -504,7 +538,9 @@ export class BrowserRunner {
 
               for (const jRes of aiOutput.executedJourneys) {
                 for (const step of jRes.steps) {
-                  if (step.screenshot) screenshots.push(step.screenshot);
+                  if (step.screenshot) {
+                    pushBoundedScreenshot(screenshots, step.screenshot, screenshotCap, this.logger);
+                  }
                   for (const cErr of step.consoleErrors) {
                     if (!consoleErrors.some((e) => e.message === cErr.message && e.url === cErr.url)) {
                       consoleErrors.push(cErr);

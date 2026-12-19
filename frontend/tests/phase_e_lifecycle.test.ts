@@ -362,4 +362,144 @@ describe('Prompt 92 Phase E — Fail-Closed Project & Account Deletion Lifecycle
       mock.operations.some((op) => op.table === 'profiles' && op.action === 'delete')
     ).toBe(false);
   });
+
+  it('recovers idempotently when retrying account deletion after transient Clerk API or partial personal project failure', async () => {
+    const authz = await import('@/lib/authz');
+    const { DELETE: deleteAccountRoute } = await import('@/app/api/account/route');
+    const { executeAccountDeletion } = await import('@/lib/lifecycle/deletion');
+
+    // A. Transient Clerk API error on first attempt, clean retry succeeds
+    const retryMock1 = createLifecycleMockService({
+      memberships: [{ id: 'm-1', organization_id: 'org-co', role: 'developer', status: 'active' }],
+      personalProjects: [],
+    });
+    mockGetSupabaseServiceClient.mockReturnValue(retryMock1.client);
+    mockDeleteClerkUser
+      .mockRejectedValueOnce(Object.assign(new Error('Clerk 503 user@example.com failed'), { status: 503 }))
+      .mockResolvedValueOnce({});
+    vi.mocked(authz.getAuthContext).mockResolvedValue({ userId: 'user_retry_1' } as any);
+
+    const firstAttempt = await deleteAccountRoute(
+      new NextRequest('http://localhost/api/account', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmUserId: 'user_retry_1' }),
+      })
+    );
+    expect(firstAttempt.status).toBe(502);
+
+    // Retry attempt: memberships now already removed, profile already deleted -> still reaches Clerk & succeeds
+    const retryMock2 = createLifecycleMockService({
+      memberships: [{ id: 'm-1', organization_id: 'org-co', role: 'developer', status: 'removed' }],
+      personalProjects: [],
+    });
+    mockGetSupabaseServiceClient.mockReturnValue(retryMock2.client);
+    const secondAttempt = await deleteAccountRoute(
+      new NextRequest('http://localhost/api/account', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmUserId: 'user_retry_1' }),
+      })
+    );
+    expect(secondAttempt.status).toBe(200);
+    const retryBody = await secondAttempt.json();
+    expect(retryBody.clerkDeleted).toBe(true);
+
+    // B. Partial personal project failure leaves remaining personal project retryable without re-failing deleted ones
+    let remainingProjects = [{ id: 'proj-p-1' }, { id: 'proj-p-2' }];
+    let removeCall = 0;
+    const partialMock = createLifecycleMockService({
+      memberships: [],
+      evidencePaths: ['test-evidence/personal/proj-p-1/r1/shot.png'],
+    });
+    partialMock.client.storage.from = () => ({
+      list: vi.fn(async (_prefix: string) => ({
+        data: [] as Array<{ id: string | null; name: string }>,
+        error: null,
+      })),
+      remove: vi.fn(async (_paths: string[]) => {
+        removeCall++;
+        if (removeCall === 2) {
+          return { data: null, error: { message: 'Transient S3 error on project 2' } };
+        }
+        return { data: ['ok'], error: null };
+      }),
+    });
+    const origFrom = partialMock.client.from;
+    partialMock.client.from = (table: string) => {
+      const chain = origFrom(table);
+      if (table !== 'projects') return chain;
+      let op: 'select' | 'delete' = 'select';
+      const origDelete = chain.delete.bind(chain);
+      chain.delete = () => {
+        op = 'delete';
+        return origDelete();
+      };
+      const origThen = chain.then;
+      chain.then = (resolve: any) => {
+        if (op === 'select') {
+          return origThen(() => resolve({ data: [...remainingProjects], error: null }));
+        }
+        return origThen((val: any) => {
+          const deletedId = Array.isArray(val?.data) ? val.data[0]?.id : undefined;
+          if (deletedId) {
+            remainingProjects = remainingProjects.filter((p) => p.id !== deletedId);
+          }
+          return resolve(val);
+        });
+      };
+      return chain;
+    };
+
+    await expect(
+      executeAccountDeletion({
+        service: partialMock.client,
+        userId: 'user_partial_retry',
+        deleteClerkUserFn: async () => true,
+      })
+    ).rejects.toMatchObject({ statusCode: 502, code: 'STORAGE_CLEANUP_FAILED' });
+    expect(remainingProjects).toEqual([{ id: 'proj-p-2' }]);
+
+    const cleanFinish = await executeAccountDeletion({
+      service: partialMock.client,
+      userId: 'user_partial_retry',
+      deleteClerkUserFn: async () => true,
+    });
+    expect(cleanFinish.deletedPersonalProjects).toBe(1);
+    expect(remainingProjects).toEqual([]);
+  });
+
+  it('returns 404 on concurrent already-deleted project and excludes PII/freeform errors from deletion audit metadata', async () => {
+    const { executeProjectDeletion } = await import('@/lib/lifecycle/deletion');
+
+    const projId = '66666666-6666-4666-8666-666666666666';
+    const baseMock = createLifecycleMockService({});
+    // Simulate concurrent delete winning: `projects.delete().select()` returns 0 rows
+    const origFrom = baseMock.client.from;
+    baseMock.client.from = (table: string) => {
+      const chain = origFrom(table);
+      if (table === 'projects') {
+        const origThen = chain.then;
+        chain.then = (resolve: any) =>
+          origThen((val: any) => resolve(Array.isArray(val?.data) ? { data: [], error: null } : val));
+      }
+      return chain;
+    };
+
+    await expect(
+      executeProjectDeletion({
+        service: baseMock.client,
+        actorUserId: 'user_race',
+        projectId: projId,
+        organizationId: null,
+      })
+    ).rejects.toMatchObject({ statusCode: 404, code: 'PROJECT_ALREADY_DELETED' });
+
+    const failedAudit = baseMock.operations.find(
+      (op) => op.table === 'rpc:record_deletion_audit' && op.args?.p_status === 'FAILED'
+    );
+    expect(failedAudit).toBeDefined();
+    expect(failedAudit?.args?.p_metadata).toEqual({ code: 'PROJECT_ALREADY_DELETED' });
+    expect(JSON.stringify(failedAudit?.args?.p_metadata)).not.toContain('@');
+  });
 });

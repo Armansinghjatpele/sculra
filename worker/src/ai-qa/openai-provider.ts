@@ -14,7 +14,11 @@ import {
 } from './types';
 import { AIProviderError } from './errors';
 import { AI_QA_PLAN_JSON_SCHEMA, validateAndNormalizeRawPlan } from './schema';
-import { AIQABudgetTracker } from './budget';
+import {
+  AIQABudgetTracker,
+  assertSupportedAIModel,
+  estimateTokensFromText,
+} from './budget';
 import { AIQABudget } from './types';
 import { CancellationToken } from '../types';
 
@@ -38,7 +42,7 @@ export class OpenAIQAProvider implements AIQAProvider {
 
   constructor(config: OpenAIQAProviderConfig = {}) {
     const apiKey = config.apiKey || process.env.OPENAI_API_KEY;
-    this.model = config.model || process.env.SCULRA_AI_MODEL || 'gpt-4o-mini';
+    const rawModel = config.model || process.env.SCULRA_AI_MODEL || 'gpt-4o-mini';
     this.timeoutMs = config.timeoutMs || 30000;
     this.maxRetries = config.maxRetries ?? 2;
     this.budgetTracker =
@@ -55,6 +59,8 @@ export class OpenAIQAProvider implements AIQAProvider {
         'openai'
       );
     }
+
+    this.model = assertSupportedAIModel(rawModel);
 
     this.client =
       config.client ||
@@ -124,9 +130,11 @@ export class OpenAIQAProvider implements AIQAProvider {
         };
       }
 
+      let apiCallDispatched = false;
       try {
         this.assertBudgetBeforeCall();
         this.budgetTracker.recordCall();
+        apiCallDispatched = true;
 
         const response = await this.client.chat.completions.create(
           {
@@ -148,6 +156,9 @@ export class OpenAIQAProvider implements AIQAProvider {
         );
 
         cancelListenerCleaned = true;
+        const choice = response.choices?.[0];
+        const content = choice?.message?.content;
+
         if (response.usage) {
           this.budgetTracker.recordTokenUsage({
             model: this.model,
@@ -155,10 +166,13 @@ export class OpenAIQAProvider implements AIQAProvider {
             completionTokens: response.usage.completion_tokens,
             totalTokens: response.usage.total_tokens,
           });
+        } else {
+          this.budgetTracker.recordTokenUsage({
+            model: this.model,
+            promptTokens: estimateTokensFromText(`${systemPrompt}\n${userPrompt}`),
+            completionTokens: content ? estimateTokensFromText(content) : 0,
+          });
         }
-
-        const choice = response.choices?.[0];
-        const content = choice?.message?.content;
 
         if (!content) {
           throw new AIProviderError(
@@ -196,6 +210,14 @@ export class OpenAIQAProvider implements AIQAProvider {
         // Check if already typed AIProviderError
         if (err instanceof AIProviderError) {
           throw err;
+        }
+
+        if (apiCallDispatched) {
+          // Account for estimated prompt tokens consumed by failed/retried upstream calls
+          this.budgetTracker.recordEstimatedAttemptUsage({
+            model: this.model,
+            promptText: `${systemPrompt}\n${userPrompt}`,
+          });
         }
 
         const status = err.status || err.statusCode;
@@ -366,6 +388,7 @@ Please analyze this deterministic assessment and produce a structured AIReleaseA
       }
     );
 
+    const content = response.choices?.[0]?.message?.content;
     if (response.usage) {
       this.budgetTracker.recordTokenUsage({
         model: this.model,
@@ -373,9 +396,14 @@ Please analyze this deterministic assessment and produce a structured AIReleaseA
         completionTokens: response.usage.completion_tokens,
         totalTokens: response.usage.total_tokens,
       });
+    } else {
+      this.budgetTracker.recordEstimatedAttemptUsage({
+        model: this.model,
+        promptText: `${systemPrompt}\n${userPrompt}`,
+        completionText: content || undefined,
+      });
     }
 
-    const content = response.choices?.[0]?.message?.content;
     if (!content) {
       throw new AIProviderError(
         'OpenAI returned empty release analysis completion.',
@@ -463,6 +491,7 @@ Please prioritize the candidate targets, select the top target IDs from the cand
       }
     );
 
+    const content = response.choices?.[0]?.message?.content;
     if (response.usage) {
       this.budgetTracker.recordTokenUsage({
         model: this.model,
@@ -470,9 +499,14 @@ Please prioritize the candidate targets, select the top target IDs from the cand
         completionTokens: response.usage.completion_tokens,
         totalTokens: response.usage.total_tokens,
       });
+    } else {
+      this.budgetTracker.recordEstimatedAttemptUsage({
+        model: this.model,
+        promptText: `${systemPrompt}\n${userPrompt}`,
+        completionText: content || undefined,
+      });
     }
 
-    const content = response.choices?.[0]?.message?.content;
     if (!content) {
       throw new AIProviderError(
         'OpenAI returned empty strategy analysis completion.',
@@ -552,6 +586,7 @@ Please evaluate this application, refine the application category if appropriate
       }
     );
 
+    const content = response.choices?.[0]?.message?.content;
     if (response.usage) {
       this.budgetTracker.recordTokenUsage({
         model: this.model,
@@ -559,9 +594,14 @@ Please evaluate this application, refine the application category if appropriate
         completionTokens: response.usage.completion_tokens,
         totalTokens: response.usage.total_tokens,
       });
+    } else {
+      this.budgetTracker.recordEstimatedAttemptUsage({
+        model: this.model,
+        promptText: `${systemPrompt}\n${userPrompt}`,
+        completionText: content || undefined,
+      });
     }
 
-    const content = response.choices?.[0]?.message?.content;
     if (!content) {
       throw new AIProviderError(
         'OpenAI returned empty product understanding completion.',

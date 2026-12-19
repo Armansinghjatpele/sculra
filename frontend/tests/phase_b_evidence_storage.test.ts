@@ -177,6 +177,12 @@ describe('Prompt 92 Phase B — Frontend Private Evidence & Signed URLs', () => 
     expect(runRes.status).toBe(200);
     const runBody = await runRes.json();
     expect(runBody.evidence[0].signedUrl).toContain('/storage/v1/object/sign/test-evidence/');
+    expect(runBody.evidenceSummary).toEqual({
+      totalScreenshots: 1,
+      availableScreenshots: 1,
+      unavailableScreenshots: 0,
+      persistenceStatus: 'COMPLETE',
+    });
     expect(mockCreateSignedUrl).toHaveBeenCalledWith(
       `org/${ORG_A}/${PROJ_A}/${RUN_A}/1700_shot.png`,
       300
@@ -244,5 +250,112 @@ describe('Prompt 92 Phase B — Frontend Private Evidence & Signed URLs', () => 
     );
     expect(refreshRes.status).toBe(403);
     expect(mockCreateSignedUrl).not.toHaveBeenCalled();
+  });
+
+  it('reports DEGRADED and FAILED persistenceStatus in GET /api/test-runs/[id] when evidence is unavailable', async () => {
+    const authz = await import('@/lib/authz');
+    const db = await import('@/services/db');
+
+    vi.mocked(authz.getAuthContext).mockResolvedValue({
+      userId: 'user_a',
+      orgId: 'org_clerk_a',
+      internalOrgId: ORG_A,
+      isPersonalWorkspace: false,
+      membershipStatus: 'ACTIVE',
+      role: 'DEVELOPER',
+      orgRole: 'org:developer',
+      actorType: 'HUMAN_ACTOR',
+      permissions: new Set(),
+      clerkToken: 'tok_a',
+    });
+    vi.mocked(authz.requireProjectPermission).mockResolvedValue({
+      authContext: {} as any,
+      project: { id: PROJ_A, organization_id: ORG_A },
+    });
+    vi.mocked(db.getTestRun).mockResolvedValue({
+      id: RUN_A,
+      projectId: PROJ_A,
+      projectName: 'App',
+      status: 'passed',
+      issuesCount: 0,
+      releaseScore: 95,
+      durationMs: 1200,
+      createdAt: 'now',
+    });
+    vi.mocked(db.getTestRunIssues).mockResolvedValue([]);
+    vi.mocked(db.getTestRunHistorySignals).mockResolvedValue([]);
+
+    // Partial failure: 1 valid signed screenshot + 1 unavailable upload + degradation observation
+    vi.mocked(db.getTestEvidence).mockResolvedValue([
+      {
+        id: EV_1,
+        testRunId: RUN_A,
+        projectId: PROJ_A,
+        type: 'screenshot',
+        title: 'Captured OK',
+        storagePath: `test-evidence/org/${ORG_A}/${PROJ_A}/${RUN_A}/1700_ok.png`,
+        createdAt: 'now',
+      },
+      {
+        id: '55555555-5555-4555-8555-555555555555',
+        testRunId: RUN_A,
+        projectId: PROJ_A,
+        type: 'screenshot',
+        title: 'Upload Failed',
+        storagePath: 'unavailable://storage_upload_failed',
+        createdAt: 'now',
+      },
+      {
+        id: '66666666-6666-4666-8666-666666666666',
+        testRunId: RUN_A,
+        projectId: PROJ_A,
+        type: 'observation',
+        title: 'Evidence Persistence Degraded',
+        message: '1 screenshot upload(s) failed',
+        createdAt: 'now',
+      },
+    ]);
+    mockCreateSignedUrl.mockResolvedValue({
+      data: {
+        signedUrl: `https://local.supabase.test/storage/v1/object/sign/test-evidence/org/${ORG_A}/${PROJ_A}/${RUN_A}/1700_ok.png?token=ok`,
+      },
+      error: null,
+    });
+
+    const { GET: getTestRunRoute } = await import('@/app/api/test-runs/[id]/route');
+    const degradedRes = await getTestRunRoute(new NextRequest(`http://localhost/api/test-runs/${RUN_A}`), {
+      params: Promise.resolve({ id: RUN_A }),
+    });
+    expect(degradedRes.status).toBe(200);
+    const degradedBody = await degradedRes.json();
+    expect(degradedBody.evidenceSummary).toEqual({
+      totalScreenshots: 2,
+      availableScreenshots: 1,
+      unavailableScreenshots: 1,
+      persistenceStatus: 'DEGRADED',
+    });
+
+    // Total upload failure: 0 signed screenshots
+    vi.mocked(db.getTestEvidence).mockResolvedValue([
+      {
+        id: '55555555-5555-4555-8555-555555555555',
+        testRunId: RUN_A,
+        projectId: PROJ_A,
+        type: 'screenshot',
+        title: 'Upload Failed',
+        storagePath: 'unavailable://storage_upload_failed',
+        createdAt: 'now',
+      },
+    ]);
+    const failedRes = await getTestRunRoute(new NextRequest(`http://localhost/api/test-runs/${RUN_A}`), {
+      params: Promise.resolve({ id: RUN_A }),
+    });
+    const failedBody = await failedRes.json();
+    expect(failedBody.evidenceSummary).toEqual({
+      totalScreenshots: 1,
+      availableScreenshots: 0,
+      unavailableScreenshots: 1,
+      persistenceStatus: 'FAILED',
+    });
   });
 });

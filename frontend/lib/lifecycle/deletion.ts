@@ -102,6 +102,27 @@ async function listStoragePrefixRecursive(
   return keys;
 }
 
+const SAFE_AUDIT_ENUM = /^[A-Z0-9_:-]{1,64}$/;
+
+/**
+ * Ensures deletion audit metadata contains strictly numeric counts, booleans,
+ * and uppercase status/reason codes—never emails, URLs, tokens, or freeform PII.
+ */
+function sanitizeAuditMetadata(raw?: Record<string, unknown>): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object') return {};
+  const clean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      clean[key] = value;
+    } else if (typeof value === 'boolean') {
+      clean[key] = value;
+    } else if (typeof value === 'string' && SAFE_AUDIT_ENUM.test(value.trim())) {
+      clean[key] = value.trim();
+    }
+  }
+  return clean;
+}
+
 async function recordDeletionAuditSafe(
   service: any,
   params: {
@@ -123,7 +144,7 @@ async function recordDeletionAuditSafe(
       p_organization_id: params.organizationId,
       p_status: params.status,
       p_storage_objects_deleted: params.storageObjectsDeleted ?? 0,
-      p_metadata: params.metadata ?? {},
+      p_metadata: sanitizeAuditMetadata(params.metadata),
     });
   } catch {
     // Audit logging should not crash cleanup when RPC isn't present in mocked tests
@@ -137,10 +158,18 @@ export async function purgeProjectStorageObjects(
 ): Promise<number> {
   const keys = new Set<string>();
 
-  const { data: evidenceRows } = await service
+  const { data: evidenceRows, error: evFetchErr } = await service
     .from('test_evidence')
     .select('storage_path')
     .eq('project_id', projectId);
+
+  if (evFetchErr) {
+    throw new LifecycleDeletionError(
+      `Failed enumerating project evidence records for purge: ${evFetchErr.message}`,
+      'EVIDENCE_ENUMERATION_FAILED',
+      502
+    );
+  }
 
   if (Array.isArray(evidenceRows)) {
     for (const row of evidenceRows) {
@@ -265,11 +294,19 @@ export async function executeProjectDeletion(params: {
       .eq('id', projectId)
       .select('id');
 
-    if (projDelErr || !Array.isArray(deletedProj) || deletedProj.length === 0) {
+    if (projDelErr) {
       throw new LifecycleDeletionError(
-        projDelErr?.message || 'Project record could not be deleted or was already removed.',
+        `Failed deleting project record: ${projDelErr.message}`,
         'PROJECT_DELETE_FAILED',
-        projDelErr ? 502 : 404
+        502
+      );
+    }
+
+    if (!Array.isArray(deletedProj) || deletedProj.length === 0) {
+      throw new LifecycleDeletionError(
+        'Project record was already deleted or no longer exists.',
+        'PROJECT_ALREADY_DELETED',
+        404
       );
     }
 
@@ -473,8 +510,20 @@ export async function executeAccountDeletion(params: {
       );
     }
 
-    // 4. Clean user-scoped notification & profile records
-    await service.from('notifications').delete().eq('clerk_user_id', userId);
+    // 4. Clean user-scoped notification & profile records idempotently
+    // (Clerk upstream deletion runs last so transient Clerk/DB errors leave the user able to safely retry.)
+    const { error: notifDelErr } = await service
+      .from('notifications')
+      .delete()
+      .eq('clerk_user_id', userId);
+
+    if (notifDelErr) {
+      throw new LifecycleDeletionError(
+        `Failed deleting user notifications: ${notifDelErr.message}`,
+        'NOTIFICATIONS_DELETE_FAILED',
+        502
+      );
+    }
 
     const { error: profileDelErr } = await service
       .from('profiles')

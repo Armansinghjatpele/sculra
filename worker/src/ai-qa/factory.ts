@@ -8,8 +8,13 @@ import { MockAIQAProvider } from './mock-provider';
 import { OpenAIQAProvider } from './openai-provider';
 import { AIQAConfig } from './types';
 import { AIProviderError } from './errors';
+import { AIQABudgetTracker } from './budget';
 
-export function createAIQAProvider(config: Partial<AIQAConfig> = {}): AIQAProvider {
+export type CreateAIQAProviderOptions = Partial<AIQAConfig> & {
+  budgetTracker?: AIQABudgetTracker;
+};
+
+export function createAIQAProvider(config: CreateAIQAProviderOptions = {}): AIQAProvider {
   const providerName = (
     config.provider ||
     process.env.SCULRA_AI_PROVIDER ||
@@ -35,6 +40,7 @@ export function createAIQAProvider(config: Partial<AIQAConfig> = {}): AIQAProvid
       return new OpenAIQAProvider({
         apiKey,
         model: process.env.SCULRA_AI_MODEL,
+        budgetTracker: config.budgetTracker,
       });
     }
 
@@ -51,7 +57,7 @@ export function createAIQAProvider(config: Partial<AIQAConfig> = {}): AIQAProvid
  * Creates AI QA Provider resolving API key through Credential Vault with env fallback.
  */
 export async function createAIQAProviderWithVault(
-  config: Partial<AIQAConfig> & { credentialId?: string },
+  config: CreateAIQAProviderOptions & { credentialId?: string },
   context?: { organizationId?: string; projectId?: string }
 ): Promise<AIQAProvider> {
   const providerName = (
@@ -90,6 +96,7 @@ export async function createAIQAProviderWithVault(
     return new OpenAIQAProvider({
       apiKey,
       model: process.env.SCULRA_AI_MODEL,
+      budgetTracker: config.budgetTracker,
     });
   }
 

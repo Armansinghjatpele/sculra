@@ -31,6 +31,7 @@ export interface RunnerOptions {
   enableVisual?: boolean;
   enableAiQa?: boolean;
   aiQaConfig?: AIQAConfig;
+  aiBudgetTracker?: import('./ai-qa/budget').AIQABudgetTracker;
   authConfig?: AuthenticationConfig;
   testIdentities?: TestIdentity[];
   authorizationChecks?: AuthorizationCheckConfig[];

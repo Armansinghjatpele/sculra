@@ -341,8 +341,13 @@ export class CampaignStateManager {
   }
 
   mergeScreenshots(screenshots: CapturedScreenshot[]): void {
-    if (screenshots && screenshots.length > 0) {
-      this.state.screenshots.push(...screenshots);
+    if (!screenshots || screenshots.length === 0) return;
+    const rawLimit = Number(process.env.SCULRA_MAX_SCREENSHOTS_PER_RUN || 100);
+    const maxScreenshots =
+      Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 100;
+    const remainingCapacity = Math.max(0, maxScreenshots - this.state.screenshots.length);
+    if (remainingCapacity > 0) {
+      this.state.screenshots.push(...screenshots.slice(0, remainingCapacity));
     }
   }
 

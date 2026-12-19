@@ -17,7 +17,7 @@ import {
   ReleaseReportGenerator,
   ReleaseAssessment,
 } from './release';
-import { createAIQAProvider } from './ai-qa';
+import { createAIQAProvider, AIQABudgetTracker } from './ai-qa';
 import {
   HistoricalAnalyzer,
   RunNormalizer,
@@ -62,6 +62,9 @@ export class JobExecutor {
     error?: string;
     releaseScore?: number;
     releaseVerdict?: string;
+    evidenceStatus?: 'COMPLETE' | 'DEGRADED' | 'FAILED' | 'NONE';
+    evidenceUploadFailedCount?: number;
+    evidenceDbFailedCount?: number;
   }> {
     const logger = new WorkerLogger(testRunId);
     logger.log('job_execution_initiated');
@@ -121,12 +124,20 @@ export class JobExecutor {
     });
     logger.log('test_run_state_updated_to_running');
 
-    // 4. Execute Browser Test Runner
-    const runner = new BrowserRunner(testRunId, project.id);
+    // 4. Execute Browser Test Runner with run-wide shared AI budget tracker
+    const runAiBudgetTracker = new AIQABudgetTracker();
+    const runner = new BrowserRunner(testRunId, project.id, {
+      aiBudgetTracker: runAiBudgetTracker,
+    });
     const result = await runner.run(targetUrl, cancellationToken);
 
     // 5. Persist Evidence Records
     const completedAt = new Date().toISOString();
+    let attemptedScreenshots = 0;
+    let evidenceUploadSucceededCount = 0;
+    let evidenceUploadFailedCount = 0;
+    let evidenceDbFailedCount = 0;
+    let evidenceCancelled = false;
 
     try {
       // 5a. Save Screenshots into private `test-evidence` bucket with tenant/project scoping
@@ -135,6 +146,7 @@ export class JobExecutor {
         Math.floor(Number(process.env.SCULRA_MAX_SCREENSHOTS_PER_RUN || 100))
       );
       const boundedScreenshots = result.screenshots.slice(0, maxScreenshots);
+      attemptedScreenshots = boundedScreenshots.length;
       if (result.screenshots.length > maxScreenshots) {
         logger.warn('screenshot_evidence_capped', {
           captured: result.screenshots.length,
@@ -143,6 +155,15 @@ export class JobExecutor {
       }
 
       for (let i = 0; i < boundedScreenshots.length; i++) {
+        if (cancellationToken?.isCancelled) {
+          evidenceCancelled = true;
+          logger.warn('screenshot_evidence_upload_aborted_cancelled', {
+            uploadedSoFar: evidenceUploadSucceededCount,
+            skippedCount: boundedScreenshots.length - i,
+          });
+          break;
+        }
+
         const item = boundedScreenshots[i];
         try {
           const upload = await this.storage.uploadScreenshot(
@@ -156,12 +177,23 @@ export class JobExecutor {
             }
           );
 
-          const persistedMessage =
-            upload.uploaded === false
-              ? upload.publicUrl || 'Screenshot capture recorded; binary upload unavailable.'
-              : 'Stored in private test-evidence storage';
+          const binaryUploaded = upload.uploaded !== false;
+          if (!binaryUploaded) {
+            evidenceUploadFailedCount++;
+            logger.warn('screenshot_evidence_upload_degraded', {
+              index: i + 1,
+              storagePath: upload.storagePath,
+              error: upload.error || 'Storage binary upload failed',
+            });
+          } else {
+            evidenceUploadSucceededCount++;
+          }
 
-          await this.supabase.from('test_evidence').insert({
+          const persistedMessage = !binaryUploaded
+            ? upload.publicUrl || 'Screenshot capture recorded; binary upload unavailable.'
+            : 'Stored in private test-evidence storage';
+
+          const insertRes = await this.supabase.from('test_evidence').insert({
             test_run_id: testRunId,
             project_id: project.id,
             type: 'screenshot',
@@ -175,14 +207,44 @@ export class JobExecutor {
               bucket: upload.bucket || 'test-evidence',
               mimeType: item.mimeType || 'image/png',
               sizeBytes: item.buffer.byteLength,
-              uploaded: upload.uploaded !== false,
+              uploaded: binaryUploaded,
             },
           });
+          if (insertRes?.error) {
+            evidenceDbFailedCount++;
+            logger.warn('screenshot_evidence_db_insert_failed', {
+              index: i + 1,
+              error: insertRes.error.message,
+            });
+          }
         } catch (uploadErr: any) {
+          evidenceUploadFailedCount++;
           logger.warn('screenshot_evidence_upload_rejected', {
             index: i + 1,
             error: uploadErr?.message || 'Evidence validation failed',
           });
+        }
+      }
+
+      if (evidenceUploadFailedCount > 0 || evidenceDbFailedCount > 0) {
+        try {
+          await this.supabase.from('test_evidence').insert({
+            test_run_id: testRunId,
+            project_id: project.id,
+            type: 'observation',
+            title: 'Evidence Persistence Degraded',
+            url: result.finalUrl || targetUrl,
+            message: `${evidenceUploadFailedCount} screenshot upload(s) and ${evidenceDbFailedCount} evidence metadata insert(s) failed; test verdict remains independent of evidence storage availability.`,
+            metadata: {
+              attemptedScreenshots,
+              evidenceUploadSucceededCount,
+              evidenceUploadFailedCount,
+              evidenceDbFailedCount,
+              evidenceCancelled,
+            },
+          });
+        } catch {
+          // Do not mask the primary test outcome if observation insert fails
         }
       }
 
@@ -750,9 +812,9 @@ export class JobExecutor {
         previousAssessment,
       });
 
-      // 6c. Run AI Release Analysis (OpenAI or Mock Provider)
+      // 6c. Run AI Release Analysis (OpenAI or Mock Provider sharing run-wide budget)
       try {
-        const provider = createAIQAProvider();
+        const provider = createAIQAProvider({ budgetTracker: runAiBudgetTracker });
         const analyzer = new ReleaseAnalyzer(provider, logger);
         const aiAnalysis = await analyzer.analyze(assessment, targetUrl, cancellationToken);
         if (aiAnalysis) {
@@ -863,6 +925,7 @@ export class JobExecutor {
           historicalRuns,
           productModel: result.productModel,
           enableAI: true,
+          budgetTracker: runAiBudgetTracker,
         });
 
         if (historicalComparison.generatedSignals.length > 0) {
@@ -919,6 +982,22 @@ export class JobExecutor {
         ? Math.max(0, Math.min(100, Math.round(assessment.overallScore)))
         : undefined;
 
+    const persistedEvidenceCount = Math.max(0, evidenceUploadSucceededCount - evidenceDbFailedCount);
+    let evidenceStatus: 'COMPLETE' | 'DEGRADED' | 'FAILED' | 'NONE' = 'NONE';
+    if (attemptedScreenshots > 0) {
+      if (
+        evidenceUploadFailedCount === 0 &&
+        evidenceDbFailedCount === 0 &&
+        !evidenceCancelled
+      ) {
+        evidenceStatus = 'COMPLETE';
+      } else if (persistedEvidenceCount > 0) {
+        evidenceStatus = 'DEGRADED';
+      } else {
+        evidenceStatus = 'FAILED';
+      }
+    }
+
     // 7. Update Test Run Final Status and Overall Score (guarded against overwriting terminal/cancelled runs)
     const runFinalFields: Record<string, any> = {
       completed_at: completedAt,
@@ -937,6 +1016,9 @@ export class JobExecutor {
       durationMs: result.durationMs,
       overallScore: measuredScore ?? null,
       recommendation: assessment ? assessment.recommendation : 'N/A',
+      evidenceStatus,
+      evidenceUploadFailedCount,
+      evidenceDbFailedCount,
     });
 
     return {
@@ -945,6 +1027,9 @@ export class JobExecutor {
       error: result.failureReason,
       releaseScore: measuredScore,
       releaseVerdict: assessment?.recommendation,
+      evidenceStatus,
+      evidenceUploadFailedCount,
+      evidenceDbFailedCount,
     };
   }
 

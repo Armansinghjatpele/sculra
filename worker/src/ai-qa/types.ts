@@ -120,6 +120,7 @@ export interface AIQABudget {
   tokensUsed: number;
   maxSpendUsd: number;
   spendUsd: number;
+  isEstimatedSpend?: boolean;
   maxCompletionTokensPerCall: number;
 }
 

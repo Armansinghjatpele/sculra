@@ -36,6 +36,7 @@ export interface AIQAOrchestratorOptions {
   config?: AIQAConfig;
   logger?: WorkerLogger;
   allowLocalhost?: boolean;
+  budgetTracker?: AIQABudgetTracker;
 }
 
 export interface AIQAOrchestratorExecutionResult {
@@ -60,6 +61,7 @@ export class AIQAOrchestrator {
   private config: Required<AIQAConfig>;
   private logger?: WorkerLogger;
   private allowLocalhost: boolean;
+  private budgetTracker: AIQABudgetTracker;
 
   constructor(browser: Browser, targetUrl: string, options: AIQAOrchestratorOptions = {}) {
     this.browser = browser;
@@ -74,7 +76,13 @@ export class AIQAOrchestrator {
       ...DEFAULT_AI_QA_CONFIG,
       ...(options.config || {}),
     };
-    this.provider = options.provider || createAIQAProvider(this.config);
+    this.budgetTracker = options.budgetTracker || new AIQABudgetTracker(this.config);
+    this.provider =
+      options.provider ||
+      createAIQAProvider({
+        ...this.config,
+        budgetTracker: this.budgetTracker,
+      });
     this.logger = options.logger;
     this.allowLocalhost = options.allowLocalhost ?? false;
   }
@@ -98,7 +106,7 @@ export class AIQAOrchestrator {
       maxIterations: this.config.maxIterations,
     });
 
-    const budgetTracker = new AIQABudgetTracker(this.config);
+    const budgetTracker = this.budgetTracker;
     const plans: AIQAPlan[] = [];
     const results: AIQAResult[] = [];
     const executedJourneys: JourneyResult[] = [];
@@ -193,7 +201,9 @@ export class AIQAOrchestrator {
       });
 
       // 4. Request Structured Plan from Provider
-      budgetTracker.recordCall();
+      if (this.provider.metadata.isDeterministicMock) {
+        budgetTracker.recordCall();
+      }
       let rawPlan: AIQAPlan;
       try {
         rawPlan = await this.provider.generatePlan(context, cancellationToken);
@@ -409,6 +419,7 @@ export class AIQAOrchestrator {
       }
     }
 
+    state.remainingBudget = budgetTracker.getBudgetState();
     this.logger?.log('ai_qa_orchestration_completed', {
       totalPlans: plans.length,
       totalResults: results.length,
