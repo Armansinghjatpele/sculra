@@ -38,6 +38,7 @@ export async function GET(
         access?.project?.organizationId ??
         (testRun as any).organizationId ??
         null,
+      runId: testRunId,
     };
 
     const [rawEvidence, issues, signals] = await Promise.all([

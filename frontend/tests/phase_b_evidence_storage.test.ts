@@ -91,6 +91,12 @@ describe('Prompt 92 Phase B — Frontend Private Evidence & Signed URLs', () => 
         { id: PROJ_A, organizationId: ORG_A }
       )
     ).toBeNull();
+    expect(
+      evidenceStorage.resolveEvidenceObjectKey(
+        `test-evidence/org/${ORG_A}/${PROJ_A}/${RUN_A}/1700_shot.png`,
+        { id: PROJ_A, organizationId: ORG_A, runId: '99999999-9999-4999-8999-999999999999' }
+      )
+    ).toBeNull();
     expect(evidenceStorage.resolveEvidenceObjectKey).toBeTypeOf('function');
   });
 
@@ -357,5 +363,39 @@ describe('Prompt 92 Phase B — Frontend Private Evidence & Signed URLs', () => 
       unavailableScreenshots: 1,
       persistenceStatus: 'FAILED',
     });
+
+    // Enumeration error in getTestEvidence fails route (never silently reports COMPLETE/NONE)
+    vi.mocked(db.getTestEvidence).mockRejectedValueOnce(new Error('Database Connection Failed: permission denied'));
+    const enumErrRes = await getTestRunRoute(new NextRequest(`http://localhost/api/test-runs/${RUN_A}`), {
+      params: Promise.resolve({ id: RUN_A }),
+    });
+    expect(enumErrRes.status).toBe(500);
+
+    // Run mismatch & missing evidence on signed URL refresh
+    const { GET: refreshEvidenceRoute } = await import(
+      '@/app/api/test-runs/[id]/evidence/[evidenceId]/route'
+    );
+    const OTHER_RUN = '77777777-7777-4777-8777-777777777777';
+    vi.mocked(db.getTestEvidenceById).mockResolvedValueOnce({
+      id: EV_1,
+      testRunId: RUN_A,
+      projectId: PROJ_A,
+      type: 'screenshot',
+      title: 'Run Mismatch Path',
+      storagePath: `test-evidence/org/${ORG_A}/${PROJ_A}/${OTHER_RUN}/1700_other.png`,
+      createdAt: 'now',
+    });
+    const runMismatchRes = await refreshEvidenceRoute(
+      new NextRequest(`http://localhost/api/test-runs/${RUN_A}/evidence/${EV_1}`),
+      { params: Promise.resolve({ id: RUN_A, evidenceId: EV_1 }) }
+    );
+    expect(runMismatchRes.status).toBe(403);
+
+    vi.mocked(db.getTestEvidenceById).mockResolvedValueOnce(null);
+    const missingEvRes = await refreshEvidenceRoute(
+      new NextRequest(`http://localhost/api/test-runs/${RUN_A}/evidence/${EV_1}`),
+      { params: Promise.resolve({ id: RUN_A, evidenceId: EV_1 }) }
+    );
+    expect(missingEvRes.status).toBe(404);
   });
 });

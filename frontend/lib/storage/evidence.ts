@@ -20,6 +20,7 @@ const SAFE_OBJECT_BASENAME = /^[a-zA-Z0-9._-]+$/;
 export interface EvidenceProjectOwnership {
   id: string;
   organizationId?: string | null;
+  runId?: string;
 }
 
 /**
@@ -71,6 +72,9 @@ export function resolveEvidenceObjectKey(
     if (!project.organizationId || project.organizationId !== orgId || project.id !== projId) {
       return null;
     }
+    if (project.runId && project.runId !== runId) {
+      return null;
+    }
     return relative;
   }
 
@@ -84,6 +88,9 @@ export function resolveEvidenceObjectKey(
       return null;
     }
     if (project.organizationId || project.id !== projId) {
+      return null;
+    }
+    if (project.runId && project.runId !== runId) {
       return null;
     }
     return relative;

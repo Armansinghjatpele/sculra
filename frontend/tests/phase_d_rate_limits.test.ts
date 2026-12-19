@@ -382,4 +382,50 @@ describe('Prompt 92 Phase D — Distributed Rate Limits, Concurrency & Campaign 
       p_slot_key: expect.stringMatching(/^slot:TEST_RUN_USER:/),
     });
   });
+
+  it('handles attach_concurrency_slot_resource failures safely and fails closed 503 on production DB interruption', async () => {
+    const {
+      acquireExecutionConcurrencySlot,
+      attachExecutionConcurrencySlot,
+      ConcurrencyLimiterUnavailableError,
+    } = await import('@/lib/execution/budgets');
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://local.supabase.test';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-key';
+    (process.env as Record<string, string>).NODE_ENV = 'production';
+
+    // Database interruption during acquire fails closed 503 in production
+    mockRpc.mockRejectedValueOnce(new Error('PG socket closed mid-transaction'));
+    await expect(
+      acquireExecutionConcurrencySlot({
+        userId: 'user_db_interrupt',
+        scope: 'TEST_RUN_USER',
+        limit: 3,
+      })
+    ).rejects.toBeInstanceOf(ConcurrencyLimiterUnavailableError);
+
+    // Rate-limit Postgres RPC failure also fails closed 503 in production (with Redis unconfigured)
+    mockRpc.mockResolvedValueOnce({ data: null, error: { message: 'connection terminated unexpectedly' } });
+    await expect(
+      checkUserRateLimit('user_db_interrupt', 'test_runs_create', { limit: 10, windowSeconds: 60 })
+    ).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'DURABLE_RATE_LIMITER_UNAVAILABLE',
+    });
+
+    // Attach resource failure does not throw when TTL bounds the orphaned slot
+    mockRpc.mockRejectedValueOnce(new Error('Attach RPC timeout'));
+    await expect(
+      attachExecutionConcurrencySlot(
+        {
+          acquired: true,
+          activeCount: 1,
+          limit: 3,
+          slotKey: 'slot:TEST_RUN_USER:ttl-bounded',
+          backend: 'postgres-rpc',
+        },
+        'run-created-ok'
+      )
+    ).resolves.toBeUndefined();
+  });
 });

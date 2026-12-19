@@ -39,13 +39,14 @@ export async function GET(
         access?.project?.organizationId ??
         (testRun as any).organizationId ??
         null,
+      runId: testRunId,
     };
 
     const evidence = await getTestEvidenceById(authContext.clerkToken, evidenceId, testRunId);
-    if (!evidence || evidence.projectId !== projectOwnership.id) {
+    if (!evidence || evidence.projectId !== projectOwnership.id || (evidence.testRunId && evidence.testRunId !== testRunId)) {
       return NextResponse.json(
         { success: false, error: 'Evidence artifact not found or access denied.' },
-        { status: 404 }
+        { status: evidence && (evidence.projectId !== projectOwnership.id || evidence.testRunId !== testRunId) ? 403 : 404 }
       );
     }
 

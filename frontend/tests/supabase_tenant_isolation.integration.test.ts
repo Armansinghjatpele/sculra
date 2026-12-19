@@ -5949,7 +5949,7 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
       }
     });
 
-    it('Scenario 49 (Prompt 92/93 Migrations #32 & #33): test-evidence Storage bucket is private and enforces tenant/project/personal RLS', async () => {
+    it('Scenario 49 (Prompt 92–94 Migrations #32–#34): test-evidence Storage bucket is private and enforces tenant/project/personal/run RLS', async () => {
       if (!preflight.config?.isLocal) {
         return;
       }
@@ -5959,37 +5959,77 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
       expect(bucket?.public).toBe(false);
 
       const personalRunCId = crypto.randomUUID();
-      const orgKeyA = `org/${testOrgAId}/${testProjectAId}/${testRunAId}/p93_ev_a.png`;
-      const orgKeyB = `org/${testOrgBId}/${testProjectBId}/${testRunBId}/p93_ev_b.png`;
-      const personalKeyC = `personal/${testPersonalProjectCId}/${personalRunCId}/p93_ev_c.png`;
+      const orgKeyA = `org/${testOrgAId}/${testProjectAId}/${testRunAId}/p94_ev_a.png`;
+      const orgKeyB = `org/${testOrgBId}/${testProjectBId}/${testRunBId}/p94_ev_b.png`;
+      const personalKeyC = `personal/${testPersonalProjectCId}/${personalRunCId}/p94_ev_c.png`;
+      const mismatchRunKey = `org/${testOrgAId}/${testProjectAId}/${testRunBId}/p94_run_mismatch.png`;
+      const crossTenantProjectKey = `org/${testOrgAId}/${testProjectBId}/${testRunBId}/p94_proj_mismatch.png`;
+      const shallowDepthKey = `org/${testOrgAId}/${testProjectAId}/p94_shallow.png`;
+      const deepDepthKey = `org/${testOrgAId}/${testProjectAId}/${testRunAId}/nested/p94_deep.png`;
+      const nonUuidKey = `org/not-a-uuid/${testProjectAId}/${testRunAId}/p94_bad_uuid.png`;
+
       const samplePng = Buffer.from(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
         'base64'
       );
 
+      // Provision matching personal test_runs row so Storage RLS run-project alignment succeeds for Personal User C
+      const { error: runCErr } = await adminClient.from('test_runs').insert({
+        id: personalRunCId,
+        project_id: testPersonalProjectCId,
+        organization_id: null,
+        trigger_type: 'manual',
+        status: 'passed',
+        created_by: userCId,
+      });
+      expect(runCErr).toBeNull();
+
       try {
-        const upA = await adminClient.storage
-          .from('test-evidence')
-          .upload(orgKeyA, samplePng, { contentType: 'image/png', upsert: true });
-        expect(upA.error).toBeNull();
+        for (const key of [
+          orgKeyA,
+          orgKeyB,
+          personalKeyC,
+          mismatchRunKey,
+          crossTenantProjectKey,
+          shallowDepthKey,
+          deepDepthKey,
+          nonUuidKey,
+        ]) {
+          const up = await adminClient.storage
+            .from('test-evidence')
+            .upload(key, samplePng, { contentType: 'image/png', upsert: true });
+          expect(up.error).toBeNull();
+        }
 
-        const upB = await adminClient.storage
+        // Disallowed MIME type (e.g. image/svg+xml) rejected even for service_role
+        const svgUp = await adminClient.storage
           .from('test-evidence')
-          .upload(orgKeyB, samplePng, { contentType: 'image/png', upsert: true });
-        expect(upB.error).toBeNull();
+          .upload(`org/${testOrgAId}/${testProjectAId}/${testRunAId}/p94_xss.svg`, Buffer.from('<svg></svg>'), {
+            contentType: 'image/svg+xml',
+            upsert: true,
+          });
+        expect(svgUp.error).toBeTruthy();
 
-        const upC = await adminClient.storage
-          .from('test-evidence')
-          .upload(personalKeyC, samplePng, { contentType: 'image/png', upsert: true });
-        expect(upC.error).toBeNull();
-
-        // Tenant A reads own evidence, Tenant B denied reading Tenant A evidence
+        // 1. Organization A member reads valid Org A evidence & can mint signed URL
         const dlA = await tenantAClient.storage.from('test-evidence').download(orgKeyA);
         expect(dlA.error).toBeNull();
+        const signA = await tenantAClient.storage.from('test-evidence').createSignedUrl(orgKeyA, 60);
+        expect(signA.error).toBeNull();
+        expect(signA.data?.signedUrl).toContain('/storage/v1/object/sign/test-evidence/');
+
+        // 2 & 5. Organization B and unrelated org member cannot read Tenant A or unrelated projects
         const dlBCross = await tenantBClient.storage.from('test-evidence').download(orgKeyA);
         expect(dlBCross.error).toBeTruthy();
+        if (tenantAMemberClient) {
+          const dlMemberCrossB = await tenantAMemberClient.storage.from('test-evidence').download(orgKeyB);
+          expect(dlMemberCrossB.error).toBeTruthy();
+          const dlMemberCrossPersonal = await tenantAMemberClient.storage
+            .from('test-evidence')
+            .download(personalKeyC);
+          expect(dlMemberCrossPersonal.error).toBeTruthy();
+        }
 
-        // Personal owner C reads own personal evidence; another user D and Tenant B denied
+        // 3 & 4. Personal owner C reads own evidence; Personal user D and Tenant B denied
         const dlC = await personalUserCClient.storage.from('test-evidence').download(personalKeyC);
         expect(dlC.error).toBeNull();
         if (personalUserDClient) {
@@ -5999,50 +6039,80 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
         const dlOrgBCrossPersonal = await tenantBClient.storage.from('test-evidence').download(personalKeyC);
         expect(dlOrgBCrossPersonal.error).toBeTruthy();
 
-        // Anon cannot read or write private evidence
+        // 6. Anonymous denied download & public HTTP URL fails (bucket is private)
         const dlAnon = await unauthenticatedClient.storage.from('test-evidence').download(orgKeyA);
         expect(dlAnon.error).toBeTruthy();
+        const pubUrl = adminClient.storage.from('test-evidence').getPublicUrl(orgKeyA).data.publicUrl;
+        const pubFetch = await fetch(pubUrl);
+        expect(pubFetch.ok).toBe(false);
+
+        // 7 & 8. Authenticated users cannot directly INSERT, UPDATE, or DELETE objects (service_role only)
         const upAnon = await unauthenticatedClient.storage
           .from('test-evidence')
           .upload(`org/${testOrgAId}/${testProjectAId}/${testRunAId}/anon_forbidden.png`, samplePng, {
             contentType: 'image/png',
           });
         expect(upAnon.error).toBeTruthy();
-
-        // Authenticated user cannot write or delete evidence directly (service_role only)
         const upAuthDirect = await tenantAClient.storage
           .from('test-evidence')
           .upload(`org/${testOrgAId}/${testProjectAId}/${testRunAId}/direct_write_denied.png`, samplePng, {
             contentType: 'image/png',
           });
         expect(upAuthDirect.error).toBeTruthy();
+        const updAuthDirect = await tenantAClient.storage
+          .from('test-evidence')
+          .update(orgKeyA, samplePng, { contentType: 'image/png' });
+        expect(updAuthDirect.error).toBeTruthy();
         const delAuthDirect = await tenantAClient.storage.from('test-evidence').remove([orgKeyA]);
         expect(delAuthDirect.data?.length ?? 0).toBe(0);
 
-        // Traversal & unexpected nested path depth denied even via authenticated client
-        const traversalSigned = await tenantAClient.storage
-          .from('test-evidence')
-          .createSignedUrl(`org/${testOrgAId}/../${testOrgBId}/${testRunBId}/p93_ev_b.png`, 60);
-        expect(traversalSigned.error).toBeTruthy();
-        const nestedDepthDl = await tenantAClient.storage
-          .from('test-evidence')
-          .download(`org/${testOrgAId}/${testProjectAId}/${testRunAId}/nested/extra.png`);
-        expect(nestedDepthDl.error).toBeTruthy();
+        // Confirm object still exists intact after denied delete attempt
+        const verifyIntact = await adminClient.storage.from('test-evidence').download(orgKeyA);
+        expect(verifyIntact.error).toBeNull();
+
+        // 10–16. Malformed paths, invalid UUIDs, wrong folder depth, backslash, traversal, cross-tenant path & project/run mismatch denied
+        for (const badPath of [
+          nonUuidKey,
+          shallowDepthKey,
+          deepDepthKey,
+          crossTenantProjectKey,
+          mismatchRunKey,
+          `org/${testOrgAId}/../${testOrgBId}/${testRunBId}/p94_ev_b.png`,
+          `org/${testOrgAId}%5c${testProjectAId}/${testRunAId}/p94_ev_a.png`,
+        ]) {
+          const badDl = await tenantAClient.storage.from('test-evidence').download(badPath);
+          expect(badDl.error, `Expected download denial for path: ${badPath}`).toBeTruthy();
+          const badSign = await tenantAClient.storage.from('test-evidence').createSignedUrl(badPath, 60);
+          expect(badSign.error, `Expected createSignedUrl denial for path: ${badPath}`).toBeTruthy();
+        }
       } finally {
-        await adminClient.storage.from('test-evidence').remove([orgKeyA, orgKeyB, personalKeyC]);
+        await adminClient.storage
+          .from('test-evidence')
+          .remove([
+            orgKeyA,
+            orgKeyB,
+            personalKeyC,
+            mismatchRunKey,
+            crossTenantProjectKey,
+            shallowDepthKey,
+            deepDepthKey,
+            nonUuidKey,
+          ]);
+        await adminClient.from('test_runs').delete().eq('id', personalRunCId);
       }
     });
 
-    it('Scenario 50 (Prompt 92/93 Migrations #32 & #33): rate-limit, atomic concurrency reservation, and deletion audit RPCs enforce service_role-only access and PG atomicity', async () => {
+    it('Scenario 50 (Prompt 92–94 Migrations #32–#33): rate-limit, atomic concurrency reservation races, cleanup & deletion audit enforce service_role and PG atomicity', async () => {
       if (!preflight.config?.isLocal) {
         return;
       }
 
-      const testUserId = `user_p93_rpc_${crypto.randomUUID().slice(0, 8)}`;
-      const rlKey = `sculra:rl:p93:${crypto.randomUUID().slice(0, 8)}`;
+      const testUserId = `user_p94_rpc_${crypto.randomUUID().slice(0, 8)}`;
+      const rlKey = `sculra:rl:p94:${crypto.randomUUID().slice(0, 8)}`;
       const acquiredKeys: string[] = [];
+      const tempRunIds: string[] = [];
 
-      // 1. Anon and Authenticated clients strictly denied invoking internal RPCs (42501)
+      // 1. Anon and Authenticated clients strictly denied invoking all internal RPCs (42501)
       const anonRl = await unauthenticatedClient.rpc('consume_rate_limit', {
         p_bucket_key: rlKey,
         p_limit: 5,
@@ -6059,6 +6129,17 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
       });
       expect(authSlot.error?.code).toBe('42501');
 
+      const authAttach = await tenantAClient.rpc('attach_concurrency_slot_resource', {
+        p_slot_key: 'slot:auth:forbidden',
+        p_resource_id: testRunAId,
+      });
+      expect(authAttach.error?.code).toBe('42501');
+
+      const authRelease = await tenantAClient.rpc('release_execution_concurrency_slot', {
+        p_slot_key: 'slot:auth:forbidden',
+      });
+      expect(authRelease.error?.code).toBe('42501');
+
       const authAudit = await tenantAClient.rpc('record_deletion_audit', {
         p_target_type: 'PROJECT',
         p_target_id: testProjectAId,
@@ -6070,35 +6151,29 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
       });
       expect(authAudit.error?.code).toBe('42501');
 
-      // 2. Service_role enforces atomic rate-limit counter and concurrent slot reservation burst
+      // 2. Service_role enforces atomic rate-limit counter and concurrent slot reservation bursts
       try {
-        const rl1 = await adminClient.rpc('consume_rate_limit', {
-          p_bucket_key: rlKey,
-          p_limit: 2,
-          p_window_seconds: 60,
-        });
-        const rl2 = await adminClient.rpc('consume_rate_limit', {
-          p_bucket_key: rlKey,
-          p_limit: 2,
-          p_window_seconds: 60,
-        });
-        const rl3 = await adminClient.rpc('consume_rate_limit', {
-          p_bucket_key: rlKey,
-          p_limit: 2,
-          p_window_seconds: 60,
-        });
-        expect(rl1.data?.[0]?.allowed).toBe(true);
-        expect(rl2.data?.[0]?.allowed).toBe(true);
-        expect(rl3.data?.[0]?.allowed).toBe(false);
+        const rlParallel = await Promise.all(
+          Array.from({ length: 5 }, () =>
+            adminClient.rpc('consume_rate_limit', {
+              p_bucket_key: rlKey,
+              p_limit: 3,
+              p_window_seconds: 60,
+            })
+          )
+        );
+        expect(rlParallel.filter((r) => r.data?.[0]?.allowed === true)).toHaveLength(3);
+        expect(rlParallel.filter((r) => r.data?.[0]?.allowed === false)).toHaveLength(2);
 
-        const slotKeys = Array.from({ length: 5 }, (_, i) => `slot:burst:${i}:${crypto.randomUUID()}`);
+        // Race A: 8 simultaneous requests competing for limit 3 -> strictly 3 acquire, 5 rejected
+        const burstKeys = Array.from({ length: 8 }, (_, i) => `slot:burst:${i}:${crypto.randomUUID()}`);
         const burst = await Promise.all(
-          slotKeys.map(async (slotKey) => {
+          burstKeys.map(async (slotKey) => {
             const res = await adminClient.rpc('acquire_execution_concurrency_slot', {
               p_user_id: testUserId,
               p_scope: 'TEST_RUN_USER',
               p_slot_key: slotKey,
-              p_limit: 2,
+              p_limit: 3,
               p_ttl_seconds: 120,
             });
             if (res.data?.[0]?.acquired) {
@@ -6107,32 +6182,187 @@ runOrSkip('Supabase Real Database RLS & Multi-Tenant Isolation Verification', ()
             return res;
           })
         );
+        expect(burst.filter((r) => r.data?.[0]?.acquired === true)).toHaveLength(3);
+        expect(burst.filter((r) => r.data?.[0]?.acquired === false)).toHaveLength(5);
 
-        const acquiredCount = burst.filter((r) => r.data?.[0]?.acquired === true).length;
-        const rejectedCount = burst.filter((r) => r.data?.[0]?.acquired === false).length;
-        expect(acquiredCount).toBe(2);
-        expect(rejectedCount).toBe(3);
+        // Race B: 5 requests competing simultaneously for the final 1 open slot (release 1 -> race 5 for slot #3)
+        const releasedSlot = acquiredKeys.pop()!;
+        const rel1 = await adminClient.rpc('release_execution_concurrency_slot', { p_slot_key: releasedSlot });
+        expect(rel1.error).toBeNull();
+        // Duplicate release is safe and idempotent
+        const relDup = await adminClient.rpc('release_execution_concurrency_slot', { p_slot_key: releasedSlot });
+        expect(relDup.error).toBeNull();
 
-        // Releasing one slot allows next reservation
-        await adminClient.rpc('release_execution_concurrency_slot', {
-          p_slot_key: acquiredKeys.pop(),
+        const finalSlotRaceKeys = Array.from({ length: 5 }, (_, i) => `slot:final:${i}:${crypto.randomUUID()}`);
+        const finalRace = await Promise.all(
+          finalSlotRaceKeys.map(async (slotKey) => {
+            const res = await adminClient.rpc('acquire_execution_concurrency_slot', {
+              p_user_id: testUserId,
+              p_scope: 'TEST_RUN_USER',
+              p_slot_key: slotKey,
+              p_limit: 3,
+              p_ttl_seconds: 120,
+            });
+            if (res.data?.[0]?.acquired) {
+              acquiredKeys.push(slotKey);
+            }
+            return res;
+          })
+        );
+        expect(finalRace.filter((r) => r.data?.[0]?.acquired === true)).toHaveLength(1);
+        expect(finalRace.filter((r) => r.data?.[0]?.acquired === false)).toHaveLength(4);
+
+        // Attach a test run resource to the slot, then complete/cancel the run -> next acquire reaps it automatically
+        const tempRunId = crypto.randomUUID();
+        tempRunIds.push(tempRunId);
+        const { error: runInsErr } = await adminClient.from('test_runs').insert({
+          id: tempRunId,
+          project_id: testProjectAId,
+          organization_id: testOrgAId,
+          trigger_type: 'manual',
+          status: 'queued',
+          created_by: userAId,
         });
-        const refillKey = `slot:refill:${crypto.randomUUID()}`;
-        const refillRes = await adminClient.rpc('acquire_execution_concurrency_slot', {
+        expect(runInsErr).toBeNull();
+
+        const attachedKey = acquiredKeys[acquiredKeys.length - 1];
+        const attRes = await adminClient.rpc('attach_concurrency_slot_resource', {
+          p_slot_key: attachedKey,
+          p_resource_id: tempRunId,
+        });
+        expect(attRes.error).toBeNull();
+
+        // Mark run cancelled so active count frees up automatically without permanent lock
+        await adminClient.from('test_runs').update({ status: 'cancelled' }).eq('id', tempRunId);
+
+        const postCompleteKey = `slot:reaped:${crypto.randomUUID()}`;
+        const postComplete = await adminClient.rpc('acquire_execution_concurrency_slot', {
           p_user_id: testUserId,
           p_scope: 'TEST_RUN_USER',
-          p_slot_key: refillKey,
-          p_limit: 2,
+          p_slot_key: postCompleteKey,
+          p_limit: 3,
           p_ttl_seconds: 120,
         });
-        expect(refillRes.data?.[0]?.acquired).toBe(true);
-        acquiredKeys.push(refillKey);
+        expect(postComplete.data?.[0]?.acquired).toBe(true);
+        acquiredKeys.push(postCompleteKey);
       } finally {
         await Promise.all(
           acquiredKeys.map((k) =>
             adminClient.rpc('release_execution_concurrency_slot', { p_slot_key: k })
           )
         );
+        if (tempRunIds.length > 0) {
+          await adminClient.from('test_runs').delete().in('id', tempRunIds);
+        }
+      }
+    });
+
+    it('Scenario 51 (Prompt 94 Phase D & F): signed Storage URLs expire/refresh end-to-end and rate limits fail over Redis -> real PG or fail closed in prod', async () => {
+      if (!preflight.config?.isLocal) {
+        return;
+      }
+
+      const { url, serviceRoleKey } = preflight.config;
+      const evKey = `org/${testOrgAId}/${testProjectAId}/${testRunAId}/p94_signed_e2e.png`;
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+      );
+
+      // 1. Real Signed URL retrieval, expiration, refresh & cross-tenant rejection against local Storage API
+      try {
+        const up = await adminClient.storage
+          .from('test-evidence')
+          .upload(evKey, pngBytes, { contentType: 'image/png', upsert: true });
+        expect(up.error).toBeNull();
+
+        // Short 1s signed URL works immediately and downloads real PNG bytes
+        const shortSigned = await tenantAClient.storage.from('test-evidence').createSignedUrl(evKey, 1);
+        expect(shortSigned.error).toBeNull();
+        expect(shortSigned.data?.signedUrl).toBeTruthy();
+
+        const liveFetch = await fetch(shortSigned.data!.signedUrl);
+        expect(liveFetch.status).toBe(200);
+        const fetchedBuf = Buffer.from(await liveFetch.arrayBuffer());
+        expect(fetchedBuf.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+        // Wait past 1s TTL -> expired signed URL must be rejected cleanly
+        await new Promise((r) => setTimeout(r, 1500));
+        const expiredFetch = await fetch(shortSigned.data!.signedUrl);
+        expect(expiredFetch.ok).toBe(false);
+
+        // Fresh 300s signed URL succeeds again
+        const refreshed = await tenantAClient.storage.from('test-evidence').createSignedUrl(evKey, 300);
+        expect(refreshed.error).toBeNull();
+        const refreshedFetch = await fetch(refreshed.data!.signedUrl);
+        expect(refreshedFetch.status).toBe(200);
+
+        // Tenant B cannot mint a signed URL for Tenant A object
+        const unauthorizedSign = await tenantBClient.storage.from('test-evidence').createSignedUrl(evKey, 300);
+        expect(unauthorizedSign.error).toBeTruthy();
+      } finally {
+        await adminClient.storage.from('test-evidence').remove([evKey]);
+      }
+
+      // 2. Real Redis -> PostgreSQL consume_rate_limit failover & fail-closed production semantics
+      const { checkUserRateLimit, setRateLimiterBackendForTests } = await import('@/lib/rate-limit');
+      const prevEnv = { ...process.env };
+      const realFetch = globalThis.fetch;
+      let redisShouldFail = false;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const target = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (target.startsWith('https://redis.local.test')) {
+          if (redisShouldFail) {
+            throw new Error('Redis connection refused');
+          }
+          return new Response(JSON.stringify([{ result: 1 }, { result: 1 }]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return realFetch(input as any, init);
+      }) as any;
+
+      try {
+        setRateLimiterBackendForTests(null);
+        (process.env as Record<string, string>).NODE_ENV = 'production';
+        process.env.UPSTASH_REDIS_REST_URL = 'https://redis.local.test';
+        process.env.UPSTASH_REDIS_REST_TOKEN = 'test-redis-tok';
+        process.env.NEXT_PUBLIC_SUPABASE_URL = url;
+        process.env.SUPABASE_SERVICE_ROLE_KEY = serviceRoleKey;
+
+        const userRlId = `user_p94_rl_${crypto.randomUUID().slice(0, 8)}`;
+
+        // Healthy Redis path
+        const redisOk = await checkUserRateLimit(userRlId, 'p94_scope', { limit: 2, windowSeconds: 60 });
+        expect(redisOk.allowed).toBe(true);
+        expect(redisOk.backend).toBe('upstash-redis');
+
+        // Redis outage fails over cleanly into REAL PostgreSQL consume_rate_limit()
+        redisShouldFail = true;
+        const pg1 = await checkUserRateLimit(userRlId, 'p94_scope', { limit: 2, windowSeconds: 60 });
+        const pg2 = await checkUserRateLimit(userRlId, 'p94_scope', { limit: 2, windowSeconds: 60 });
+        const pg3 = await checkUserRateLimit(userRlId, 'p94_scope', { limit: 2, windowSeconds: 60 });
+        expect(pg1.backend).toBe('postgres-rpc');
+        expect(pg1.allowed).toBe(true);
+        expect(pg2.allowed).toBe(true);
+        expect(pg3.allowed).toBe(false);
+        expect(pg3.remaining).toBe(0);
+
+        // Production with BOTH Redis and Postgres unavailable MUST fail closed even if SCULRA_ALLOW_MEMORY_RATE_LIMIT=true
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        process.env.SCULRA_ALLOW_MEMORY_RATE_LIMIT = 'true';
+        await expect(
+          checkUserRateLimit(userRlId, 'p94_scope', { limit: 2, windowSeconds: 60 })
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: 'DURABLE_RATE_LIMITER_UNAVAILABLE',
+        });
+      } finally {
+        globalThis.fetch = realFetch;
+        setRateLimiterBackendForTests(null);
+        process.env = prevEnv;
       }
     });
   });
