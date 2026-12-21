@@ -73,9 +73,9 @@ USER pwuser
 # Expose HTTP health and readiness port
 EXPOSE 8080
 
-# Container health probe checking the lightweight health endpoint
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:' + (process.env.WORKER_HEALTH_PORT || 8080) + '/health', (res) => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
+# Container health probe checking the lightweight readiness endpoint on runtime PORT or WORKER_HEALTH_PORT
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "require('http').get('http://127.0.0.1:' + (process.env.PORT || process.env.WORKER_HEALTH_PORT || 8080) + '/ready', (res) => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
 # Deterministic production startup command
 CMD ["node", "worker/dist/index.js"]

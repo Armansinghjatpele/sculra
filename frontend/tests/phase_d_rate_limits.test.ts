@@ -428,4 +428,32 @@ describe('Prompt 92 Phase D — Distributed Rate Limits, Concurrency & Campaign 
       )
     ).resolves.toBeUndefined();
   });
+
+  it('fails closed in Vercel Preview staging (VERCEL_ENV=preview, NODE_ENV=production) even when memory fallback is enabled', async () => {
+    const { acquireExecutionConcurrencySlot, ConcurrencyLimiterUnavailableError } = await import(
+      '@/lib/execution/budgets'
+    );
+
+    (process.env as Record<string, string>).NODE_ENV = 'production';
+    process.env.VERCEL_ENV = 'preview';
+    process.env.SCULRA_ALLOW_MEMORY_RATE_LIMIT = 'true';
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    await expect(
+      checkUserRateLimit('staging_user_1', 'test_runs_create', { limit: 10, windowSeconds: 60 })
+    ).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'DURABLE_RATE_LIMITER_UNAVAILABLE',
+    });
+
+    await expect(
+      acquireExecutionConcurrencySlot({
+        userId: 'staging_user_1',
+        scope: 'TEST_RUN_USER',
+        limit: 3,
+      })
+    ).rejects.toBeInstanceOf(ConcurrencyLimiterUnavailableError);
+  });
 });
